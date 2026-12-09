@@ -15,4 +15,4 @@ First release, for Eider 0.10 (`eider = "0.10"`): distributed tracing as a libra
 - `tracing.rpcmw`: the same for eider-rpc's JSON-RPC (`server`, `wrap`, `call`, `notify`).
 - `tracing.logs`: trace and span ids on eider-logging records (`with_span`, `with_ids`, `with_context` on eider-logging's context hook) and finished spans as log records (`exporter`).
 - It takes over from eider-http's `http/trace`, which stays in eider-http 0.10 unchanged; README.md "Decisions" has the mapping.
-- Not done: a current span kept by the runtime, span links, OTLP over TLS or as Protobuf, baggage, gRPC span names, a traced form of eider-http's pooled client (README.md "Limits and what is not done").
+- Not done: a current span kept by the runtime, span links, OTLP over TLS or as Protobuf, baggage, gRPC tracing, a traced form of eider-http's pooled client (README.md "Limits and what is not done").

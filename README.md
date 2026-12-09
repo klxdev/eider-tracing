@@ -335,8 +335,9 @@ fn main() uses io, clock {
 math.add (server) trace=0af7651916cd43dd8448eb211c80319c
 ```
 
-gRPC and Connect handlers of eider-rpc are `http.Handler`s too, so `httpmw.wrap` traces them
-as HTTP requests; there are no gRPC-specific span names or attributes yet.
+eider-rpc's unary Connect handler (`connect.handler`) is an `http.Handler`, so `httpmw.wrap`
+traces it as HTTP requests. Its gRPC server is an HTTP/2 stream handler (`h2.StreamHandler`),
+which this library has no layer for: gRPC calls are not traced.
 
 ## Logs
 
@@ -506,7 +507,8 @@ are different numbers.
   span. No span per HTTP/2 stream event.
 - RPC: JSON-RPC methods are not handed the span, so a method cannot start children of the
   server span (eider-rpc's `jsonrpc.Method` is `fn(Params)`; a hook there would be needed). The
-  typed client `rpc/remote` has no traced form. No gRPC or Connect span names.
+  typed client `rpc/remote` has no traced form. gRPC (eider-rpc's HTTP/2 stream handlers and
+  its gRPC client) is not traced at all; Connect only as plain HTTP requests.
 - Moving eider-http's per-route telemetry (`http/metrics` by route) here is not done: metrics
   are outside this issue's scope. `http/trace` is superseded but still in eider-http (above).
 - Metrics and the performance profiler are not part of this library.
