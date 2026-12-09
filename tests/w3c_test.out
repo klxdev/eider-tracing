@@ -1,0 +1,113 @@
+-- traceparent: the specification's examples
+ok   version=0 0af7651916cd43dd8448eb211c80319c b7ad6b7169203331 flags=1 sampled=true
+ok   version=0 4bf92f3577b34da6a3ce929d0e0e4736 00f067aa0ba902b7 flags=1 sampled=true
+ok   version=0 4bf92f3577b34da6a3ce929d0e0e4736 00f067aa0ba902b7 flags=0 sampled=false
+ok   version=0 0af7651916cd43dd8448eb211c80319c 00f067aa0ba902b7 flags=1 sampled=true
+-- traceparent: flags are a bit field (only bit 0 is defined)
+ok   version=0 0af7651916cd43dd8448eb211c80319c b7ad6b7169203331 flags=3 sampled=true
+ok   version=0 0af7651916cd43dd8448eb211c80319c b7ad6b7169203331 flags=254 sampled=false
+-- traceparent: a later version is read by its first four fields
+ok   version=1 0af7651916cd43dd8448eb211c80319c b7ad6b7169203331 flags=1 sampled=true
+ok   version=1 0af7651916cd43dd8448eb211c80319c b7ad6b7169203331 flags=1 sampled=true
+ok   version=204 0af7651916cd43dd8448eb211c80319c b7ad6b7169203331 flags=1 sampled=true
+-- traceparent: malformed
+none []
+none [00]
+none [00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331]
+none [00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-1]
+none [00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra]
+none [00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-010]
+none [ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01]
+none [01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01.extra]
+none [00-00000000000000000000000000000000-b7ad6b7169203331-01]
+none [00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01]
+none [00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01]
+none [00-0af7651916cd43dd8448eb211c80319c-B7AD6B7169203331-01]
+none [00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-0G]
+none [0g-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01]
+none [00-0af7651916cd43dd8448eb211c80319-cb7ad6b7169203331-01]
+none [00_0af7651916cd43dd8448eb211c80319c_b7ad6b7169203331_01]
+none [00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01 ]
+none [ 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01]
+none [00-0af7651916cd43dd8448eb211c80319z-b7ad6b7169203331-01]
+-- traceparent: written back
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-ab
+true
+false
+true
+false
+-- tracestate: the specification's examples
+ok   2 [rojo=00f067aa0ba902b7,congo=t61rcWkgMzE]
+ok   2 [congo=ucfJifl5GOE,rojo=00f067aa0ba902b7]
+ok   2 [vendorname1=opaqueValue1,vendorname2=opaqueValue2]
+ok   1 [fw529a3039@dt=FW4;129;12345678]
+ok   1 [rojo=00f067aa0ba902b7]
+-- tracestate: optional whitespace and empty members
+ok   2 [rojo=1,congo=2]
+ok   2 [rojo=1,congo=2]
+ok   0 []
+ok   0 []
+ok   1 [a=value with spaces]
+ok   3 [a-b_c*d/e=1,0tenant@sys=2,t@s=x:y;z]
+-- tracestate: malformed (the whole header is dropped)
+none [rojo]
+none [=1]
+none [rojo=]
+none [Rojo=1]
+none [1rojo=1]
+none [ro jo=1]
+none [rojo=1,rojo=2]
+none [rojo=a=b]
+none [rojo=1,congo]
+none [tenant@=1]
+none [@sys=1]
+none [tenant@Sys=1]
+none [tenant@0sys=1]
+none [tenant@fifteen_chars_x=1]
+none [a@b@c=1]
+none [rojo=café]
+-- tracestate: sizes
+true
+false
+true
+false
+true
+false
+32
+true
+-- tracestate: several headers are one list
+rojo=1,congo=2,kasai=3
+-- tracestate: get, put (to the front), remove
+t61rcWkgMzE
+true
+congo=ucfJifl5GOE,rojo=00f067aa0ba902b7
+kasai=new,rojo=00f067aa0ba902b7,congo=t61rcWkgMzE
+true
+true
+congo=t61rcWkgMzE
+0
+32
+true
+true
+
+-- tracing.extract: a caller's headers as a context
+true
+true
+true
+0af7651916cd43dd8448eb211c80319c
+b7ad6b7169203331
+rojo=1,congo=2
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
+2
+congo=3,rojo=1
+false
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00
+-- tracing.extract: an invalid tracestate is dropped, the trace kept
+true
+0
+-- tracing.extract: no or an invalid traceparent is no context, whatever the tracestate
+false
+false
+0

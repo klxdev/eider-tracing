@@ -1,0 +1,230 @@
+//! tracing/w3c: the two headers of W3C Trace Context (https://www.w3.org/TR/trace-context/,
+//! the level 1 Recommendation): `traceparent` and `tracestate`, parsed strictly and written
+//! back. No clock, no ids of its own: `tracing` builds on it.
+//!
+//!     let p = w3c.parse_traceparent(sys.lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"))
+//!     let ts = w3c.parse_tracestate(sys.lit("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"))
+//!
+//! `traceparent` is `version-trace_id-parent_id-flags`: a 2-hex version other than `ff`, a
+//! 32-hex trace id and a 16-hex parent id (lowercase, neither all zeros) and 2-hex flags.
+//! Version 00 has exactly these four fields (55 bytes); a later version may add more after a
+//! `-`, and its first four fields are read as version 00's. Anything else is `None`: the
+//! caller starts a new trace.
+//!
+//! `tracestate` is a list of at most 32 `key=value` members, each vendor's own. Keys are
+//! `simple` (`a-z` then up to 255 of `a-z 0-9 _ - * /`) or `tenant@system` (tenant: `a-z` or
+//! a digit, then up to 240 of the same set; system: `a-z` then up to 13); values are 1 to 256
+//! printable ASCII bytes without `,` and `=`, not ending in a space. Empty members are
+//! skipped. A member that breaks a rule, a key that appears twice or a 33rd member makes the
+//! whole header invalid (`None`), and the caller goes on without it; the trace itself is kept.
+
+import std.bytes
+
+/// A parsed `traceparent`: the ids as the 32 and 16 lowercase hex bytes they came as.
+pub type TraceParent = { version: u8, trace_id: List[u8], parent_id: List[u8], flags: u8 }
+
+/// The `sampled` bit of the trace flags.
+pub const SAMPLED: u8 = 1
+
+fn hexval(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48) as i32 }
+    if c >= 97 && c <= 102 { return (c - 87) as i32 }
+    -1
+}
+
+fn hexdigit(n: u8) -> u8 {
+    if n < 10 { return 48 + n }
+    87 + n
+}
+
+/// Whether `b` is lowercase hex only.
+pub fn is_hex(b: List[u8]) -> bool {
+    for c in b {
+        if hexval(c) < 0 { return false }
+    }
+    true
+}
+
+fn all_zero(b: List[u8]) -> bool {
+    for c in b {
+        if c != 48 { return false }
+    }
+    true
+}
+
+/// Whether `id` is a trace id: 32 lowercase hex bytes, not all zeros.
+pub fn valid_trace_id(id: List[u8]) -> bool { id.len() == 32 && is_hex(id) && !all_zero(id) }
+
+/// Whether `id` is a span id: 16 lowercase hex bytes, not all zeros.
+pub fn valid_span_id(id: List[u8]) -> bool { id.len() == 16 && is_hex(id) && !all_zero(id) }
+
+/// A `traceparent` value, or None when it is not one (see the module comment).
+pub fn parse_traceparent(v: List[u8]) -> Option[TraceParent] {
+    if v.len() < 55 { return None }
+    if v[2] != 45 || v[35] != 45 || v[52] != 45 { return None }
+    let version = bytes.slice(v, 0, 2)
+    let trace_id = bytes.slice(v, 3, 35)
+    let parent_id = bytes.slice(v, 36, 52)
+    let flags = bytes.slice(v, 53, 55)
+    if !is_hex(version) || !is_hex(flags) { return None }
+    if !valid_trace_id(trace_id) || !valid_span_id(parent_id) { return None }
+    let ver = (hexval(version[0]) * 16 + hexval(version[1])) as u8
+    if ver == 255 { return None }
+    if ver == 0 {
+        if v.len() != 55 { return None }
+    } else if v.len() > 55 && v[55] != 45 {
+        return None
+    }
+    let fl = (hexval(flags[0]) * 16 + hexval(flags[1])) as u8
+    Some(TraceParent(ver, trace_id, parent_id, fl))
+}
+
+/// The version 00 `traceparent` value of a span: `00-<trace_id>-<span_id>-<flags>`.
+pub fn format_traceparent(trace_id: List[u8], span_id: List[u8], flags: u8) -> List[u8] {
+    let mut o: List[u8] = List.new()
+    o.push(48)
+    o.push(48)
+    o.push(45)
+    bytes.append(inout o, trace_id)
+    o.push(45)
+    bytes.append(inout o, span_id)
+    o.push(45)
+    o.push(hexdigit(flags / 16))
+    o.push(hexdigit(flags % 16))
+    o
+}
+
+/// One member of a `tracestate`.
+pub type Member = { key: List[u8], value: List[u8] }
+
+/// A `tracestate`: its members in order, the most recently changed first.
+pub type TraceState = { members: List[Member] }
+
+/// The most members a `tracestate` has.
+pub const MAX_MEMBERS: usize = 32
+
+fn key_char(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 42 || c == 47
+}
+
+fn lcalpha(c: u8) -> bool { c >= 97 && c <= 122 }
+
+fn key_part(k: List[u8], from: usize, to: usize, max: usize, digit_first: bool) -> bool {
+    if to <= from || to - from > max { return false }
+    let first = k[from]
+    if !lcalpha(first) && !(digit_first && first >= 48 && first <= 57) { return false }
+    let mut i = from + 1
+    while i < to {
+        if !key_char(k[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Whether `k` is a `tracestate` key.
+pub fn valid_key(k: List[u8]) -> bool {
+    match bytes.find_byte(k, 64, 0) {
+        Some(at) => key_part(k, 0, at, 241, true) && key_part(k, at + 1, k.len(), 14, false)
+        None => key_part(k, 0, k.len(), 256, false)
+    }
+}
+
+/// Whether `v` is a `tracestate` value.
+pub fn valid_value(v: List[u8]) -> bool {
+    if v.len() == 0 || v.len() > 256 { return false }
+    for c in v {
+        if c < 32 || c > 126 || c == 44 || c == 61 { return false }
+    }
+    v[v.len() - 1] != 32
+}
+
+fn trim_ows(s: List[u8]) -> List[u8] {
+    let mut a: usize = 0
+    let mut b = s.len()
+    while a < b && (s[a] == 32 || s[a] == 9) { a += 1 }
+    while b > a && (s[b - 1] == 32 || s[b - 1] == 9) { b -= 1 }
+    bytes.slice(s, a, b)
+}
+
+/// An empty `tracestate`.
+pub fn tracestate() -> TraceState { TraceState(List.new()) }
+
+/// A `tracestate` header value, or None when it is invalid (see the module comment). Several
+/// `tracestate` headers are one value joined with `,` (`parse_tracestates`).
+pub fn parse_tracestate(v: List[u8]) -> Option[TraceState] {
+    let mut out: List[Member] = List.new()
+    for part in bytes.split(v, 44) {
+        let m = trim_ows(part)
+        if m.len() == 0 { continue }
+        let eq = bytes.find_byte(m, 61, 0)?
+        let key = bytes.slice(m, 0, eq)
+        let value = bytes.slice(m, eq + 1, m.len())
+        if !valid_key(key) || !valid_value(value) { return None }
+        for seen in out {
+            if bytes.eq(seen.key, key) { return None }
+        }
+        if out.len() == MAX_MEMBERS { return None }
+        out.push(Member(key, value))
+    }
+    Some(TraceState(out))
+}
+
+/// The `tracestate` of a request that carries the header more than once: the values in the
+/// order they came, as one list.
+pub fn parse_tracestates(values: List[List[u8]]) -> Option[TraceState] {
+    let mut sep: List[u8] = List.new()
+    sep.push(44)
+    parse_tracestate(bytes.join(values, sep))
+}
+
+impl TraceState {
+    /// The value of `key`, if there is one.
+    fn get(self, key: str) -> Option[List[u8]] {
+        let k = key.bytes()
+        for m in self.members {
+            if bytes.eq(m.key, k) { return Some(m.value.copy()) }
+        }
+        None
+    }
+
+    /// How many members there are.
+    fn len(self) -> usize { self.members.len() }
+
+    /// The state with `key` set to `value` and moved to the front, as the specification asks of
+    /// a vendor that changes its member; the last member is dropped when that makes a 33rd.
+    /// None when the key or the value is invalid.
+    fn put(self, key: str, value: List[u8]) -> Option[TraceState] {
+        let k = key.bytes()
+        if !valid_key(k) || !valid_value(value) { return None }
+        let mut out: List[Member] = List.new()
+        out.push(Member(k, value))
+        for m in self.members {
+            if bytes.eq(m.key, k) { continue }
+            if out.len() == MAX_MEMBERS { break }
+            out.push(m)
+        }
+        Some(TraceState(out))
+    }
+
+    /// The state without `key`.
+    fn remove(self, key: str) -> TraceState {
+        let k = key.bytes()
+        let mut out: List[Member] = List.new()
+        for m in self.members {
+            if !bytes.eq(m.key, k) { out.push(m) }
+        }
+        TraceState(out)
+    }
+
+    /// The header value: `key=value` members joined with `,` (empty for no members: send no header).
+    fn format(self) -> List[u8] {
+        let mut o: List[u8] = List.new()
+        for m in self.members {
+            if o.len() > 0 { o.push(44) }
+            bytes.append(inout o, m.key)
+            o.push(61)
+            bytes.append(inout o, m.value)
+        }
+        o
+    }
+}

@@ -1,0 +1,49 @@
+-- a root span with attributes, an event and a status
+true
+true
+true
+0
+-- children: the same trace, the parent's span id
+42
+risk check kind=internal trace=27e8ac81e7bc3b89fbca662387d9c66d span=1b4c1de5e260702b parent=f53a29a2695577c0 start=1030 end=1040 status=Okay
+charge card kind=client trace=27e8ac81e7bc3b89fbca662387d9c66d span=f53a29a2695577c0 parent=dfd64551e2e186eb start=1020 end=1050 status=Failed("card declined")
+send receipt kind=internal trace=27e8ac81e7bc3b89fbca662387d9c66d span=d6a4ec196a4061af parent=dfd64551e2e186eb start=1060 end=1070 status=Unset
+  to = Text("ada@example.org")
+checkout kind=internal trace=27e8ac81e7bc3b89fbca662387d9c66d span=dfd64551e2e186eb parent=- start=1000 end=1080 status=Unset
+  user = Text("ada")
+  items = Int(4)
+  gift = Flag(false)
+  total = Float(12.5)
+  region = Text("eu")
+  event priced at 1010 [Attr { key: "lines", value: Int(4) }, Attr { key: "currency", value: Text("EUR") }]
+-- after the end: nothing changes, nothing is exported twice
+false
+4
+true
+Some(Text("ada"))
+80
+-- a child of a span that ended is still in its trace
+audit kind=internal trace=27e8ac81e7bc3b89fbca662387d9c66d span=7161c94bf7973371 parent=dfd64551e2e186eb start=1090 end=1100 status=Unset
+-- starting from a context
+resumed kind=internal trace=27e8ac81e7bc3b89fbca662387d9c66d span=845c091421549e4a parent=dfd64551e2e186eb start=1110 end=1120 status=Unset
+fresh kind=internal trace=3aa90b5d1da844945ca3053b01506db6 span=870ed6c1c956ee44 parent=- start=1130 end=1140 status=Unset
+false
+0
+-- limits: attributes and events past them are counted
+limited kind=internal trace=88e12c067aa132ef19fe702a68ccba58 span=203670d0e4681933 parent=- start=1150 end=1180 status=Unset
+  a = Int(10)
+  b = Int(2)
+  event one at 1160 []
+  dropped: 1 attributes, 1 events
+shop
+-- tee and discard
+2
+1
+-- seeded ids repeat; OS ids are valid and differ
+27e8ac81e7bc3b89fbca662387d9c66d
+true
+false
+32
+16
+false
+55

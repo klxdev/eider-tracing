@@ -1,0 +1,58 @@
+//! tracing/logs: trace and span ids on eider-logging records, so that a log line and the span
+//! it was written under find each other.
+//!
+//!     let lg = logs.with_span(base, span)       // every record: trace_id, span_id, trace_flags
+//!     lg.info("charged", logging.fields().int("cents", 1250))
+//!
+//! A span's ids never change, so `with_span` adds them as fields of the logger (`Logger.with`):
+//! make the logger where the span starts and hand both down. `with_context` is for a logger that
+//! outlives spans: it uses eider-logging's context hook (`Logger.with_context`), which asks a
+//! function for the context at every record; a context that is not valid (`tracing.none()`)
+//! adds no fields. The field names are OpenTelemetry's for logs in JSON: `trace_id`, `span_id`,
+//! `trace_flags` (two hex digits).
+//!
+//! `exporter` goes the other way: each finished span as one log record.
+
+import std.bytes
+import logging
+import tracing
+import tracing.w3c
+
+/// The fields of `ctx`: `trace_id`, `span_id` and `trace_flags`; none when `ctx` is not valid.
+pub fn fields(ctx: tracing.Context) -> logging.Fields {
+    if !ctx.is_valid() { return logging.fields() }
+    let tp = w3c.format_traceparent(ctx.trace_id, ctx.span_id, ctx.flags)
+    let flags = String.from_bytes(bytes.slice(tp, 53, 55)).unwrap_or(String.from("00"))
+    logging.fields().text("trace_id", ctx.trace_id_text()).text("span_id", ctx.span_id_text()).text("trace_flags", flags)
+}
+
+/// A logger whose records carry the ids of `span`.
+pub fn with_span(lg: logging.Logger, span: tracing.Span) -> logging.Logger { lg.with(fields(span.context())) }
+
+/// A logger whose records carry the ids of `ctx`.
+pub fn with_ids(lg: logging.Logger, ctx: tracing.Context) -> logging.Logger { lg.with(fields(ctx)) }
+
+/// A logger that asks `current` for the context at every record it writes (eider-logging's
+/// context hook) and adds its ids; no fields while `current` gives `tracing.none()`.
+pub fn with_context(lg: logging.Logger, current: fn() -> tracing.Context) -> logging.Logger {
+    lg.with_context(|| -> logging.Fields { fields(current()) })
+}
+
+/// The fields of a finished span's record: `trace_id`, `span_id`, `parent_id` (when there is
+/// one), `name`, `kind`, `duration_us`, and `error` for a failed span.
+pub fn span_fields(s: tracing.SpanData) -> logging.Fields {
+    let mut f = logging.fields().text("trace_id", s.ctx.trace_id_text()).text("span_id", s.ctx.span_id_text())
+    if s.parent_id.len() > 0 { f = f.text("parent_id", String.from_bytes(s.parent_id.copy()).unwrap_or(String.from(""))) }
+    f = f.text("name", s.name.copy()).text("kind", String.from(tracing.kind_name(s.kind))).int("duration_us", (s.end_ns - s.start_ns) / 1000)
+    match s.status {
+        tracing.Failed(m) => { f = f.error(m.copy()) }
+        _ => {}
+    }
+    f
+}
+
+/// An exporter that writes each finished span as a record of `lg` (`msg` "span", level info;
+/// the record's own `time` is when the span ended).
+pub fn exporter(lg: logging.Logger) -> tracing.Exporter uses io, clock {
+    |s: tracing.SpanData| -> () { lg.info("span", span_fields(s)) }
+}

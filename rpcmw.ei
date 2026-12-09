@@ -1,0 +1,202 @@
+//! tracing/rpcmw: tracing for eider-rpc's JSON-RPC 2.0 over HTTP.
+//!
+//! Server. `server(tr, table)` is `jsonrpc.handler(table)` traced, and `wrap(tr, h)` traces
+//! any handler that answers JSON-RPC:
+//!
+//!     r.post("/rpc", rpcmw.server(tr, t))                 // r: an http/router Router
+//!
+//! Each HTTP request is one span of kind server, continuing the caller's `traceparent`. A
+//! single call is named by its method (`math.add`) and has OpenTelemetry's RPC attributes:
+//! `rpc.system` ("jsonrpc"), `rpc.jsonrpc.version`, `rpc.method`, `rpc.jsonrpc.request_id`
+//! (not for a notification), and, when the reply is an error, `rpc.jsonrpc.error_code` and
+//! `rpc.jsonrpc.error_message` and a failed status. A batch is one span named `batch` with
+//! `rpc.jsonrpc.batch_size`; its calls are not spans of their own. A body that is not a call
+//! is a span named `invalid request`. The method is read from the body by parsing it a second
+//! time (the dispatch table parses it again); for a request that is not sampled nothing is
+//! parsed.
+//!
+//! A method (`jsonrpc.Method`, `fn(Params) -> Result[...]`) is not handed the request, so it
+//! cannot start child spans of the server span through this module: eider-rpc has no hook for
+//! that yet (README, "Not done").
+//!
+//! Client. `call` and `notify` are `rpc/client`'s under a span of kind client that is a child
+//! of `parent`, named by the method, with the span's `traceparent` on the HTTP request:
+//!
+//!     let reply = rpcmw.call(span, inout conn, "/rpc", "math.add", params, 1, dl)?
+
+import core.sys
+import std.bytes
+import std.time
+import json
+import http
+import http.client
+import rpc.client as rpcclient
+import rpc.jsonrpc
+import tracing
+import tracing.httpmw
+
+fn text(b: List[u8]) -> String { String.from_bytes(b.copy()).unwrap_or(String.from("")) }
+
+fn id_text(d: json.Doc, node: u32) -> Option[String] {
+    match json.as_int(d, node) {
+        Some(n) => { return Some(String.from_int(n)) }
+        None => {}
+    }
+    match json.as_str(d, node) {
+        Some(s) => Some(text(s))
+        None => None
+    }
+}
+
+/// What a request body says it is: the method (or "batch", or "invalid request") and the
+/// attributes that follow from the body.
+fn describe(body: List[u8]) -> (String, tracing.Attrs) {
+    let base = tracing.attrs().text("rpc.system", String.from("jsonrpc")).text("rpc.jsonrpc.version", String.from("2.0"))
+    let invalid = String.from("invalid request")
+    let d = match json.parse(body) {
+        Ok(x) => x
+        Err(e) => { return (invalid, base) }
+    }
+    let k = json.kind(d, d.root)
+    if k == json.ARRAY { return (String.from("batch"), base.int("rpc.jsonrpc.batch_size", json.len(d, d.root) as i64)) }
+    if k != json.OBJECT { return (invalid, base) }
+    let method = match json.field(d, d.root, "method") {
+        Some(m) => {
+            match json.as_str(d, m) {
+                Some(s) => text(s)
+                None => { return (invalid, base) }
+            }
+        }
+        None => { return (invalid, base) }
+    }
+    let mut a = base.text("rpc.method", method.copy())
+    match json.field(d, d.root, "id") {
+        Some(i) => {
+            match id_text(d, i) {
+                Some(t) => { a = a.text("rpc.jsonrpc.request_id", t) }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    (method, a)
+}
+
+fn record_reply(span: tracing.Span, resp: http.Response) {
+    if resp.status >= 500 {
+        let mut m = String.from("HTTP status ")
+        m.append(String.from_int(resp.status as i64))
+        span.fail(m)
+        return
+    }
+    if resp.status != 200 { return }
+    let d = match json.parse(resp.body) {
+        Ok(x) => x
+        Err(e) => { return }
+    }
+    if json.kind(d, d.root) != json.OBJECT { return }
+    match json.field(d, d.root, "error") {
+        Some(e) => {
+            match json.field(d, e, "code") {
+                Some(c) => span.int("rpc.jsonrpc.error_code", json.as_int(d, c).unwrap_or(0))
+                None => {}
+            }
+            let msg = match json.field(d, e, "message") {
+                Some(m) => text(json.as_str(d, m).unwrap_or(List.new()))
+                None => String.from("")
+            }
+            span.text("rpc.jsonrpc.error_message", msg.copy())
+            span.fail(msg)
+        }
+        None => {}
+    }
+}
+
+/// Traces every JSON-RPC request `h` answers (see the module comment). `h`'s request carries
+/// the span's context as `httpmw.server`'s does (`httpmw.context(req)`).
+pub fn wrap(tr: tracing.Tracer, h: http.Handler) -> http.Handler uses io, clock {
+    |req: http.Request| -> http.Response {
+        let span = tr.begin(String.from("jsonrpc"), tracing.Server, httpmw.extract(req))
+        if span.is_recording() {
+            let (name, a) = describe(req.body)
+            span.set_name(name)
+            span.set_all(a)
+        }
+        let resp = h(httpmw.with_context(req, span.context()))
+        if span.is_recording() { record_reply(span, resp) }
+        span.end()
+        resp
+    }
+}
+
+/// `jsonrpc.handler(t)`, traced.
+pub fn server(tr: tracing.Tracer, t: jsonrpc.Table) -> http.Handler uses io, clock { wrap(tr, jsonrpc.handler(t)) }
+
+fn client_span(parent: tracing.Span, method: str, id: Option[i64]) -> tracing.Span uses io, clock {
+    let span = parent.child_kind(method, tracing.Client)
+    span.text("rpc.system", String.from("jsonrpc"))
+    span.text("rpc.jsonrpc.version", String.from("2.0"))
+    span.text("rpc.method", String.from(method))
+    match id {
+        Some(n) => span.text("rpc.jsonrpc.request_id", String.from_int(n))
+        None => {}
+    }
+    span
+}
+
+fn post(span: tracing.Span, inout c: client.Conn, target: str, body: List[u8], dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
+    let mut req = http.request("POST", sys.lit(target))
+    req.set_header("Content-Type", sys.lit("application/json"))
+    req.body = body
+    c.request(httpmw.inject(span.context(), req), dl)
+}
+
+fn failed[T](span: tracing.Span, why: String) -> Result[T, String] uses clock {
+    span.fail(why.copy())
+    span.end()
+    Err(why)
+}
+
+fn status_error(status: i32) -> String {
+    let mut m = String.from("jsonrpc: HTTP status ")
+    m.append(String.from_int(status as i64))
+    m
+}
+
+/// `rpc/client`'s `call` under a client span that is a child of `parent`: calls `method` with
+/// `params` (JSON text; empty for none) at `target` on `c`, with id `id`. An error reply fails
+/// the span (and is still an `Ok(Fault(e))`, as in `rpc/client`).
+pub fn call(parent: tracing.Span, inout c: client.Conn, target: str, method: str, params: List[u8], id: i64, dl: time.Deadline) -> Result[rpcclient.Reply, String] uses net, io, clock {
+    let span = client_span(parent, method, Some(id))
+    let resp = match post(span, inout c, target, rpcclient.request_body(sys.lit(method), params, Some(id)), dl) {
+        Ok(r) => r
+        Err(why) => { return failed(span, why) }
+    }
+    if resp.status != 200 { return failed(span, status_error(resp.status)) }
+    let reply = match rpcclient.parse_reply(resp.body, id) {
+        Ok(r) => r
+        Err(why) => { return failed(span, why) }
+    }
+    match reply {
+        rpcclient.Fault(e) => {
+            span.int("rpc.jsonrpc.error_code", e.code)
+            span.text("rpc.jsonrpc.error_message", text(e.message))
+            span.fail(text(e.message))
+        }
+        rpcclient.Value(d, n) => {}
+    }
+    span.end()
+    Ok(reply)
+}
+
+/// `rpc/client`'s `notify` under a client span: Ok when the server answered 204.
+pub fn notify(parent: tracing.Span, inout c: client.Conn, target: str, method: str, params: List[u8], dl: time.Deadline) -> Result[bool, String] uses net, io, clock {
+    let span = client_span(parent, method, None)
+    let resp = match post(span, inout c, target, rpcclient.request_body(sys.lit(method), params, None), dl) {
+        Ok(r) => r
+        Err(why) => { return failed(span, why) }
+    }
+    if resp.status != 204 { return failed(span, status_error(resp.status)) }
+    span.end()
+    Ok(true)
+}

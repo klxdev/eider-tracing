@@ -1,0 +1,232 @@
+// tracing/jsonl and tracing/otlp: the JSON-lines exporter's output; the OTLP/HTTP JSON body
+// (field names and value encodings of the OTLP specification, checked by reading the body
+// back as JSON); and the exporter against an eider-http server on the loopback that plays
+// the collector: success, partial success, a status to retry and a final one.
+import core.sys
+import std.bytes
+import std.io
+import std.net
+import std.task
+import std.time
+import json
+import http
+import http.server
+import tracing
+import tracing.jsonl
+import tracing.otlp
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+/// What the collector saw and what it answers next.
+type Seen = { requests: List[http.Request], answers: List[http.Response] }
+
+fn collector_app(st: Mutex[Seen]) -> http.Handler {
+    |req: http.Request| -> http.Response {
+        st.modify(|inout s: Seen| -> http.Response {
+            s.requests.push(req.copy())
+            if s.answers.len() == 0 { return http.json_response(200, lit("{{}}")) }
+            let a = s.answers[0].copy()
+            let mut rest: List[http.Response] = List.new()
+            for i in 1..s.answers.len() { rest.push(s.answers[i].copy()) }
+            s.answers = rest
+            a
+        })
+    }
+}
+
+fn answer(st: Mutex[Seen], status: i32, body: str) {
+    st.modify(|inout s: Seen| -> () { s.answers.push(http.json_response(status, lit(body))) })
+}
+
+fn sample_spans() -> List[tracing.SpanData] uses io, clock {
+    let c = tracing.collector()
+    // 2026-11-01T12:34:56.789Z, one millisecond per reading of the clock
+    let tr = tracing.tracer(c.exporter()).with_ids(tracing.seeded(7)).with_clock(tracing.steps(1793536496788000000, 1000000)).with_scope("shop")
+    let parent = tracing.extract(Some(lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")), Some(lit("rojo=00f067aa0ba902b7")))
+    let root = tr.start_kind("GET /todos/:id", tracing.Server, parent)
+    root.text("http.request.method", String.from("GET"))
+    root.int("http.response.status_code", 200)
+    root.flag("cache.hit", false)
+    root.float("load", 0.75)
+    root.text("note", String.from("quote \" backslash \\ newline \n tab \t caf\u{e9}"))
+    root.event("cache miss", tracing.attrs().text("key", String.from("todo:7")).int("shard", 3))
+    let db = root.child_kind("SELECT todos", tracing.Client)
+    db.fail(String.from("connection reset"))
+    db.end()
+    let other = tr.with_scope("").with_limits(1, 0).root("background")
+    other.int("a", 1)
+    other.int("b", 2)
+    other.event("lost", tracing.attrs())
+    other.float("nan", 0.0 / 0.0)
+    other.ok()
+    other.end()
+    root.event("done", tracing.attrs())
+    root.end()
+    c.spans()
+}
+
+fn show_path(d: json.Doc, at: u32, path: str) uses io {
+    let mut keys: List[List[u8]] = List.new()
+    for k in bytes.split(lit(path), 46) { keys.push(k) }
+    let mut node = at
+    for k in keys {
+        if json.kind(d, node) == json.ARRAY {
+            node = json.at(d, node, bytes.parse_u64(k).unwrap_or(0) as u32).unwrap()
+            continue
+        }
+        match json.get(d, node, k) {
+            Some(n) => { node = n }
+            None => {
+                print("{path}: absent")
+                return
+            }
+        }
+    }
+    let mut l = lit(path)
+    l.push(32)
+    l.push(61)
+    l.push(32)
+    json.write_into(inout l, d, node)
+    io.outln(l)
+}
+
+fn keys_of(d: json.Doc, node: u32) -> List[u8] {
+    let mut out: List[u8] = List.new()
+    for i in 0..json.len(d, node) {
+        if i > 0 { out.push(32) }
+        bytes.append(inout out, json.as_str(d, json.key_at(d, node, i).unwrap()).unwrap())
+    }
+    out
+}
+
+fn main() uses io, clock, net, threads {
+    let spans = sample_spans()
+
+    print("-- JSON lines")
+    for s in spans { io.outln(jsonl.line(s)) }
+    print("-- the stdout exporter writes the same line")
+    let dev = tracing.tracer(jsonl.stdout()).with_ids(tracing.seeded(1)).with_clock(tracing.steps(0, 1500))
+    let d1 = dev.root("dev")
+    d1.end()
+    io.outln(jsonl.rfc3339(0))
+    io.outln(jsonl.rfc3339(1793536496789000001))
+    io.outln(jsonl.float_json(1.5))
+    io.outln(jsonl.float_json(0.0 / 0.0))
+    io.outln(jsonl.float_json(1.0 / 0.0))
+    io.outln(jsonl.float_json(-1.0 / 0.0))
+
+    print("-- the OTLP body")
+    let resource = tracing.attrs().text("service.name", String.from("todos")).text("service.version", String.from("1.2.3")).int("process.pid", 4711)
+    let body = otlp.payload(resource, spans)
+    io.outln(body)
+    print("-- read back: the names and encodings the specification gives")
+    let d = json.parse(body).unwrap()
+    io.outln(keys_of(d, d.root))
+    let rs = json.at(d, json.field(d, d.root, "resourceSpans").unwrap(), 0).unwrap()
+    io.outln(keys_of(d, rs))
+    show_path(d, rs, "resource.attributes.0")
+    show_path(d, rs, "resource.attributes.2.value")
+    let scopes = json.field(d, rs, "scopeSpans").unwrap()
+    print(json.len(d, scopes))
+    show_path(d, scopes, "0.scope")
+    show_path(d, scopes, "1.scope")
+    let first = json.at(d, json.field(d, json.at(d, scopes, 0).unwrap(), "spans").unwrap(), 1).unwrap()
+    io.outln(keys_of(d, first))
+    for p in ["traceId", "spanId", "parentSpanId", "traceState", "flags", "name", "kind", "startTimeUnixNano", "endTimeUnixNano", "attributes.1", "attributes.2.value", "attributes.3.value", "events.0", "status"] {
+        show_path(d, first, p)
+    }
+    let child = json.at(d, json.field(d, json.at(d, scopes, 0).unwrap(), "spans").unwrap(), 0).unwrap()
+    for p in ["name", "kind", "parentSpanId", "flags", "status", "attributes"] { show_path(d, child, p) }
+    let bg = json.at(d, json.field(d, json.at(d, scopes, 1).unwrap(), "spans").unwrap(), 0).unwrap()
+    io.outln(keys_of(d, bg))
+    for p in ["parentSpanId", "flags", "kind", "attributes", "droppedAttributesCount", "droppedEventsCount", "status"] { show_path(d, bg, p) }
+    print(otlp.kind_code(tracing.Producer))
+    print(otlp.kind_code(tracing.Consumer))
+    print("-- no spans, no resource")
+    io.outln(otlp.payload(tracing.attrs(), List.new()))
+
+    print("-- over HTTP to a collector on the loopback")
+    let seen = Mutex.new(Seen(List.new(), List.new()))
+    let mut cfg = server.config()
+    cfg.log = None
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let tok = task.root()
+    let (t2, s2, st2) = (tok, srv, seen)
+    let th = spawn(|| -> server.Stats { s2.serve(collector_app(st2), t2).unwrap() })
+    let ep = otlp.endpoint(net.ipv4(127, 0, 0, 1, srv.port())).with_resource(resource).with_header("X-Api-Key", lit("secret")).with_timeout(time.seconds(5))
+    match ep.send(spans) {
+        Ok(r) => print("accepted, rejected={r.rejected}")
+        Err(f) => print("failed: {f.message}")
+    }
+    let got = seen.get().requests[0].copy()
+    io.outln(got.method)
+    io.outln(got.target)
+    io.outln(got.header("content-type").unwrap())
+    io.outln(got.header("x-api-key").unwrap())
+    print(got.body == body)
+
+    print("-- partial success, a status to retry, a final status, an answer that is not JSON")
+    answer(seen, 200, "{{\"partialSuccess\":{{\"rejectedSpans\":\"2\",\"errorMessage\":\"two spans are too old\"}}}}")
+    answer(seen, 200, "{{\"partialSuccess\":{{\"rejectedSpans\":1}}}}")
+    answer(seen, 503, "{{\"code\":14,\"message\":\"collector is restarting\"}}")
+    answer(seen, 429, "")
+    answer(seen, 400, "{{\"code\":3,\"message\":\"bad request\"}}")
+    answer(seen, 200, "not json")
+    for i in 0..6 {
+        match ep.send(spans) {
+            Ok(r) => print("accepted, rejected={r.rejected} message=[{r.message}]")
+            Err(f) => print("failed: status={f.status} retry={f.retry} [{f.message}]")
+        }
+    }
+
+    print("-- a buffer: flush in batches, keep the batch after a status to retry, drop it after a final one")
+    seen.modify(|inout s: Seen| -> () { s.requests = List.new() })
+    let buf = tracing.buffer(5)
+    let tr = tracing.tracer(buf.exporter()).with_ids(tracing.seeded(9)).with_clock(tracing.steps(0, 1))
+    for i in 0..7 {
+        let s = tr.root("queued")
+        s.int("i", i as i64)
+        s.end()
+    }
+    print("queued={buf.len()} dropped={buf.dropped()}")
+    let small = ep.with_max_batch(2)
+    let f1 = otlp.flush(buf, small)
+    print("sent={f1.sent} lost={f1.lost} failed={f1.failure.is_some()} requests={seen.get().requests.len()} queued={buf.len()}")
+    for i in 0..3 {
+        let s = tr.root("again")
+        s.end()
+    }
+    answer(seen, 200, "{{}}")
+    answer(seen, 503, "")
+    let f2 = otlp.flush(buf, small)
+    print("sent={f2.sent} lost={f2.lost} retry={f2.failure.unwrap().retry} queued={buf.len()}")
+    answer(seen, 400, "")
+    let f3 = otlp.flush(buf, small)
+    print("sent={f3.sent} lost={f3.lost} retry={f3.failure.unwrap().retry} queued={buf.len()}")
+    let f4 = otlp.flush(buf, small)
+    print("sent={f4.sent} lost={f4.lost} failed={f4.failure.is_some()}")
+
+    print("-- run: flushes until its token is cancelled, then once more")
+    seen.modify(|inout s: Seen| -> () { s.requests = List.new() })
+    let stop = task.root()
+    let (b3, e3, s3) = (buf, ep, stop)
+    let sender = spawn(|| -> i64 { otlp.run(b3, e3, time.millis(20), s3).sent })
+    let a = tr.root("first")
+    a.end()
+    let dl = time.after_ms(5000)
+    while seen.get().requests.len() == 0 && !dl.expired() { time.sleep_ms(2) }
+    print(seen.get().requests.len() >= 1)
+    let b = tr.root("last")
+    b.end()
+    stop.cancel()
+    print(sender.join())
+    print(buf.len())
+
+    print("-- nobody listens: a failure to retry, the spans stay queued")
+    tok.cancel()
+    let stats = th.join()
+    let c = tr.root("kept")
+    c.end()
+    let f5 = otlp.flush(buf, ep.with_timeout(time.millis(500)))
+    print("sent={f5.sent} status={f5.failure.unwrap().status} retry={f5.failure.unwrap().retry} queued={buf.len()}")
+}

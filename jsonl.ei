@@ -1,0 +1,127 @@
+//! tracing/jsonl: finished spans as JSON lines, for development: one object per span on
+//! stdout (or stderr), readable as it is and by `jq`.
+//!
+//!     let tr = tracing.tracer(jsonl.stdout())
+//!
+//!     {"name":"GET /todos/:id","trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"50f5647d2380309d",
+//!      "parent_id":"b7ad6b7169203331","kind":"server","start":"2026-11-01T12:34:56.789Z","duration_ns":1500000,
+//!      "status":"unset","attributes":{"http.response.status_code":200}}
+//!
+//! (one line; wrapped here). The keys, in this order: `name`, `trace_id`, `span_id`, `parent_id`
+//! (not for a trace's first span), `kind`, `start` (RFC 3339, UTC, to the nanosecond),
+//! `duration_ns`, `status` ("unset", "ok" or "error"), `error` (the message of a failed span),
+//! `scope` (when the tracer has one), `tracestate` (when there is one), `attributes` (an object,
+//! when there are any), `events` (an array of `name`, `time`, `attributes`, when there are any),
+//! `dropped_attributes` and `dropped_events` (when not 0). A float that JSON has no number for is
+//! the string "NaN", "Infinity" or "-Infinity". The whole line is one write, so lines of spans
+//! that end on different tasks do not mix.
+//!
+//! This is a development format, not a wire format: nothing reads it back. `line` builds a
+//! line without writing it.
+
+import core.sys
+import std.bytes
+import std.io
+import std.time
+import json
+import tracing
+
+/// A float as JSON: a number, or the string "NaN", "Infinity" or "-Infinity".
+pub fn float_json(v: f64) -> List[u8] {
+    if v != v { return sys.lit("\"NaN\"") }
+    if v > 1.7976931348623157e308 { return sys.lit("\"Infinity\"") }
+    if v < -1.7976931348623157e308 { return sys.lit("\"-Infinity\"") }
+    v.to_string().bytes()
+}
+
+fn value(inout w: json.Writer, v: tracing.Value) {
+    match v {
+        tracing.Text(s) => w.string(s.bytes())
+        tracing.Int(n) => w.int(n)
+        tracing.Flag(b) => w.bool(b)
+        tracing.Float(f) => {
+            w.sep()
+            bytes.append(inout w.out, float_json(f))
+        }
+    }
+}
+
+fn attributes(inout w: json.Writer, list: List[tracing.Attr]) {
+    w.begin_object()
+    for a in list {
+        w.key(a.key.bytes())
+        value(inout w, a.value)
+    }
+    w.end_object()
+}
+
+fn member(inout w: json.Writer, key: str, v: List[u8]) {
+    w.key(sys.lit(key))
+    w.string(v)
+}
+
+/// Nanoseconds since the Unix epoch as RFC 3339 text in UTC ("2026-11-01T12:34:56.789Z").
+pub fn rfc3339(unix_ns: i64) -> List[u8] { time.unix_nanos(unix_ns).rfc3339().bytes() }
+
+/// The line of one span (no trailing newline).
+pub fn line(s: tracing.SpanData) -> List[u8] {
+    let mut w = json.writer()
+    w.begin_object()
+    member(inout w, "name", s.name.bytes())
+    member(inout w, "trace_id", s.ctx.trace_id.copy())
+    member(inout w, "span_id", s.ctx.span_id.copy())
+    if s.parent_id.len() > 0 { member(inout w, "parent_id", s.parent_id.copy()) }
+    member(inout w, "kind", sys.lit(tracing.kind_name(s.kind)))
+    member(inout w, "start", rfc3339(s.start_ns))
+    w.key(sys.lit("duration_ns"))
+    w.int(s.end_ns - s.start_ns)
+    match s.status {
+        tracing.Unset => member(inout w, "status", sys.lit("unset"))
+        tracing.Okay => member(inout w, "status", sys.lit("ok"))
+        tracing.Failed(m) => {
+            member(inout w, "status", sys.lit("error"))
+            member(inout w, "error", m.bytes())
+        }
+    }
+    if s.scope.len() > 0 { member(inout w, "scope", s.scope.bytes()) }
+    if s.ctx.tracestate.len() > 0 { member(inout w, "tracestate", s.ctx.tracestate.copy()) }
+    if s.attrs.len() > 0 {
+        w.key(sys.lit("attributes"))
+        attributes(inout w, s.attrs)
+    }
+    if s.events.len() > 0 {
+        w.key(sys.lit("events"))
+        w.begin_array()
+        for e in s.events {
+            w.begin_object()
+            member(inout w, "name", e.name.bytes())
+            member(inout w, "time", rfc3339(e.time_ns))
+            if e.attrs.len() > 0 {
+                w.key(sys.lit("attributes"))
+                attributes(inout w, e.attrs)
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if s.dropped_attrs > 0 {
+        w.key(sys.lit("dropped_attributes"))
+        w.int(s.dropped_attrs)
+    }
+    if s.dropped_events > 0 {
+        w.key(sys.lit("dropped_events"))
+        w.int(s.dropped_events)
+    }
+    w.end_object()
+    w.out
+}
+
+/// An exporter that writes each finished span as a line on stdout.
+pub fn stdout() -> tracing.Exporter uses io {
+    |s: tracing.SpanData| -> () { io.outln(line(s)) }
+}
+
+/// An exporter that writes each finished span as a line on stderr.
+pub fn stderr() -> tracing.Exporter uses io {
+    |s: tracing.SpanData| -> () { io.errln(line(s)) }
+}

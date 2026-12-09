@@ -1,0 +1,46 @@
+-- decisions: (no parent, sampled parent, unsampled parent)
+always_on: true true true
+always_off: false false false
+parent_based(always_on): true true false
+parent_based(always_off): false true false
+-- ratio: by the last 8 bytes of the trace id
+ratio(0.0): low=false mid=false high=false
+ratio(0.25): low=true mid=false high=false
+ratio(0.5): low=true mid=true high=false
+ratio(0.75): low=true mid=true high=false
+ratio(1.0): low=true mid=true high=true
+false
+true
+false
+true
+false
+true
+-- ratio over 2000 seeded traces (a span and its child each): whole traces, about the ratio
+ratio(0.0): spans even=true within 0.03=true
+ratio(0.1): spans even=true within 0.03=true
+ratio(0.5): spans even=true within 0.03=true
+ratio(0.9): spans even=true within 0.03=true
+ratio(1.0): spans even=true within 0.03=true
+0
+-- a span that is not sampled
+false
+true
+false
+55
+true
+false
+0
+-- parent-based: a remote parent decides
+true
+false
+00-0af7651916cd43dd8448eb211c80319c-
+-00
+false
+1
+joined, sampled
+true
+b7ad6b7169203331
+-- always_on overrides an unsampled parent; always_off a sampled one
+true
+false
+1

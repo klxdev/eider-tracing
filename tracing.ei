@@ -1,0 +1,662 @@
+//! tracing: distributed tracing for Eider programs. A trace is a tree of spans; a span is a
+//! named piece of work with a start, an end, attributes, events and a status. Finished spans
+//! go to an exporter (`tracing.jsonl` for development, `tracing.otlp` for a collector).
+//!
+//!     import tracing
+//!     import tracing.jsonl
+//!
+//!     let tr = tracing.tracer(jsonl.stdout())
+//!     let req = tr.root("handle order")
+//!     req.text("order.id", String.from("o-17"))
+//!     let db = req.child("load order")          // a child: same trace, parent = req
+//!     db.end()
+//!     req.end()
+//!
+//! The context is explicit. A `Span` is a small value; the code that does a piece of work is
+//! handed the span it works under and starts children from it. A closure that is spawned as a
+//! task or queued on a pool captures the span like any other value, so the trace follows the
+//! work wherever the scheduler runs it: there is no "current span" kept by the runtime, and
+//! nothing to restore after a task parks and resumes on another worker (README, "Where the
+//! context lives").
+//!
+//!     let s = req                                // a handle to the same span
+//!     let t = spawn(|| -> i32 {
+//!         let c = s.child("in a task")
+//!         c.end()
+//!         0
+//!     })
+//!
+//! Copies of a `Span` are handles to one span: an attribute set through any of them is on the
+//! span, and the first `end` ends it. A `Context` is the part that crosses a process boundary
+//! (trace id, span id, flags, tracestate): `span.context()`, `ctx.traceparent()`,
+//! `tracing.extract(traceparent, tracestate)`.
+//!
+//! Sampling is decided when a span starts (`Tracer.with_sampler`): `always_on`, `always_off`,
+//! `ratio(0.1)` (by trace id, so every service keeps the same traces) and
+//! `parent_based(s)` (a span follows its parent's decision; `s` decides for a trace's first
+//! span). The default is `parent_based(always_on())`. A span that is not sampled still has a
+//! context to propagate, with the sampled flag off; it records nothing and is not exported.
+//!
+//! Tests take ids and time from the tracer, so both can be fixed: `with_ids(tracing.seeded(7))`
+//! and `with_clock(tracing.steps(start_ns, step_ns))`; `tracing.collector()` keeps finished
+//! spans in a list.
+
+import std.atomic
+import std.bytes
+import std.encoding
+import std.random
+import std.time
+import tracing.w3c
+
+// ---- the context
+
+/// What identifies a span to other processes: the trace it belongs to, its own id, the trace
+/// flags and the `tracestate` (a valid header value, or empty). Ids are lowercase hex, as
+/// `traceparent` carries them. `remote` says the context came from another process.
+pub type Context = { trace_id: List[u8], span_id: List[u8], flags: u8, tracestate: List[u8], remote: bool }
+
+/// No context: a span started under it begins a new trace.
+pub fn none() -> Context { Context(List.new(), List.new(), 0, List.new(), false) }
+
+impl Context {
+    /// Whether this is the context of a span (false for `none()`).
+    fn is_valid(self) -> bool { self.trace_id.len() == 32 && self.span_id.len() == 16 }
+
+    /// Whether the trace is sampled (the `sampled` flag).
+    fn sampled(self) -> bool { (self.flags & w3c.SAMPLED) == w3c.SAMPLED }
+
+    /// The `traceparent` header value naming this span as the parent (empty for `none()`).
+    fn traceparent(self) -> List[u8] {
+        if !self.is_valid() { return List.new() }
+        w3c.format_traceparent(self.trace_id, self.span_id, self.flags)
+    }
+
+    /// The `tracestate` as members (`get`, `put`, `remove`).
+    fn state(self) -> w3c.TraceState {
+        w3c.parse_tracestate(self.tracestate).unwrap_or(w3c.tracestate())
+    }
+
+    /// The context with another `tracestate`.
+    fn with_state(self, ts: w3c.TraceState) -> Context {
+        Context(self.trace_id, self.span_id, self.flags, ts.format(), self.remote)
+    }
+
+    /// The trace id as text.
+    fn trace_id_text(self) -> String { String.from_bytes(self.trace_id.copy()).unwrap_or(String.from("")) }
+
+    /// The span id as text.
+    fn span_id_text(self) -> String { String.from_bytes(self.span_id.copy()).unwrap_or(String.from("")) }
+}
+
+/// The context a caller sent: the request's `traceparent` and `tracestate` header values.
+/// A missing or invalid `traceparent` gives `none()` (and the `tracestate` is ignored, as the
+/// specification says); an invalid `tracestate` is dropped and the trace kept.
+pub fn extract(traceparent: Option[List[u8]], tracestate: Option[List[u8]]) -> Context {
+    let tp = match traceparent {
+        Some(v) => v
+        None => { return none() }
+    }
+    let p = match w3c.parse_traceparent(tp) {
+        Some(x) => x
+        None => { return none() }
+    }
+    let mut state: List[u8] = List.new()
+    match tracestate {
+        Some(v) => {
+            match w3c.parse_tracestate(v) {
+                Some(ts) => { state = ts.format() }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    Context(p.trace_id, p.parent_id, p.flags, state, true)
+}
+
+// ---- what a span records
+
+/// An attribute's value.
+pub type Value = | Text(v: String) | Int(v: i64) | Flag(v: bool) | Float(v: f64)
+
+/// One attribute.
+pub type Attr = { key: String, value: Value }
+
+/// Attributes built one after another: `tracing.attrs().text("peer", p).int("bytes", 512)`.
+pub type Attrs = { list: List[Attr] }
+
+/// No attributes.
+pub fn attrs() -> Attrs { Attrs(List.new()) }
+
+fn put(inout list: List[Attr], key: String, value: Value) {
+    let mut i: usize = 0
+    while i < list.len() {
+        if list[i].key == key {
+            list[i].value = value
+            return
+        }
+        i += 1
+    }
+    list.push(Attr(key, value))
+}
+
+impl Attrs {
+    /// The attributes with `key` set to `value` (a key that is there already gets the new value).
+    fn set(self, key: str, value: Value) -> Attrs {
+        let mut l = self.list.copy()
+        put(inout l, String.from(key), value)
+        Attrs(l)
+    }
+    fn text(self, key: str, value: String) -> Attrs { self.set(key, Text(value)) }
+    fn int(self, key: str, value: i64) -> Attrs { self.set(key, Int(value)) }
+    fn flag(self, key: str, value: bool) -> Attrs { self.set(key, Flag(value)) }
+    fn float(self, key: str, value: f64) -> Attrs { self.set(key, Float(value)) }
+
+    /// The value of `key`, if it is set.
+    fn get(self, key: str) -> Option[Value] { find(self.list, key) }
+}
+
+/// The value of `key` in `list`, if it is set.
+pub fn find(list: List[Attr], key: str) -> Option[Value] {
+    let k = String.from(key)
+    for a in list {
+        if a.key == k { return Some(a.value.copy()) }
+    }
+    None
+}
+
+/// Something that happened at one moment of a span.
+pub type Event = { name: String, time_ns: i64, attrs: List[Attr] }
+
+/// What a span is to the call it describes: the server or the client side of a remote call, the
+/// producer or the consumer of a message, or work inside the program.
+pub type Kind = | Internal | Server | Client | Producer | Consumer
+
+/// "internal", "server", "client", "producer" or "consumer".
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        Internal => "internal"
+        Server => "server"
+        Client => "client"
+        Producer => "producer"
+        Consumer => "consumer"
+    }
+}
+
+/// How a span ended: not said, well, or failed with a message.
+pub type Status = | Unset | Okay | Failed(message: String)
+
+/// A finished span, as an exporter gets it. Times are wall-clock nanoseconds since the Unix
+/// epoch; `parent_id` is empty for the first span of a trace; `scope` is the tracer's name.
+pub type SpanData = {
+    ctx: Context,
+    parent_id: List[u8],
+    parent_remote: bool,
+    name: String,
+    kind: Kind,
+    start_ns: i64,
+    end_ns: i64,
+    attrs: List[Attr],
+    events: List[Event],
+    status: Status,
+    dropped_attrs: i64,
+    dropped_events: i64,
+    scope: String,
+}
+
+impl SpanData {
+    /// The attribute `key`, if the span has it.
+    fn attr(self, key: str) -> Option[Value] { find(self.attrs, key) }
+
+    /// How long the span took.
+    fn duration_ns(self) -> i64 { self.end_ns - self.start_ns }
+}
+
+// ---- exporters
+
+/// What gets every finished, sampled span: called once per span, on the task that ended it.
+pub type Exporter = fn(SpanData)
+
+/// An exporter that drops every span.
+pub fn discard() -> Exporter { |s: SpanData| -> () {} }
+
+/// An exporter that hands each span to `a`, then to `b`.
+pub fn tee(a: Exporter, b: Exporter) -> Exporter {
+    |s: SpanData| -> () {
+        a(s.copy())
+        b(s)
+    }
+}
+
+/// Finished spans kept in a list, in the order they ended (for tests). Copies share the list.
+pub type Collector = { st: Mutex[List[SpanData]] }
+
+/// An empty collector: `tracing.tracer(c.exporter())` fills it.
+pub fn collector() -> Collector { Collector(Mutex.new(List.new())) }
+
+impl Collector {
+    fn exporter(self) -> Exporter {
+        let st = self.st
+        |s: SpanData| -> () {
+            st.modify(|inout l: List[SpanData]| -> () { l.push(s) })
+        }
+    }
+
+    /// The spans that ended so far.
+    fn spans(self) -> List[SpanData] { self.st.get() }
+
+    /// How many spans ended so far.
+    fn len(self) -> usize { self.st.get().len() }
+
+    /// Forgets the spans.
+    fn clear(self) { self.st.set(List.new()) }
+}
+
+/// A bounded queue of finished spans for an exporter that sends them in batches
+/// (`tracing.otlp`): ending a span only appends to it. When it holds `max` spans, further
+/// ones are counted in `dropped` and not kept. Copies share the queue.
+pub type Buffer = { st: Mutex[List[SpanData]], max: usize, lost: atomic.Atomic }
+
+/// An empty buffer that holds at most `max` spans.
+pub fn buffer(max: usize) -> Buffer { Buffer(Mutex.new(List.new()), max, atomic.new(0)) }
+
+impl Buffer {
+    fn exporter(self) -> Exporter {
+        let b = self
+        |s: SpanData| -> () { b.add(s) }
+    }
+
+    /// Queues `s`, or counts it as dropped when the buffer is full.
+    fn add(self, s: SpanData) {
+        let max = self.max
+        let kept = self.st.modify(|inout l: List[SpanData]| -> bool {
+            if l.len() >= max { return false }
+            l.push(s)
+            true
+        })
+        if !kept {
+            let n = self.lost.add(1, atomic.Relaxed)
+        }
+    }
+
+    /// Takes every queued span out, oldest first.
+    fn take(self) -> List[SpanData] {
+        self.st.modify(|inout l: List[SpanData]| -> List[SpanData] {
+            let out = l.copy()
+            l = List.new()
+            out
+        })
+    }
+
+    /// Puts spans back at the front (after a send that failed), keeping at most `max`: the
+    /// newest are counted as dropped.
+    fn put_back(self, spans: List[SpanData]) {
+        let max = self.max
+        let over = self.st.modify(|inout l: List[SpanData]| -> i64 {
+            let mut all = spans.copy()
+            for s in l { all.push(s) }
+            let mut cut: i64 = 0
+            while all.len() > max {
+                all.pop()
+                cut += 1
+            }
+            l = all
+            cut
+        })
+        if over > 0 {
+            let n = self.lost.add(over, atomic.Relaxed)
+        }
+    }
+
+    /// How many spans are queued.
+    fn len(self) -> usize { self.st.get().len() }
+
+    /// How many spans were dropped because the buffer was full.
+    fn dropped(self) -> i64 { self.lost.load(atomic.Relaxed) }
+}
+
+// ---- ids, time, sampling
+
+/// Where ids come from: the operating system's random source, or a seed and a counter
+/// (the same ids on every run: for tests). Copies of a seeded source share the counter.
+pub type Ids = | Os | Seeded(counter: atomic.Atomic, seed: i64)
+
+/// Random ids from the operating system (the default).
+pub fn os_ids() -> Ids { Os }
+
+/// Reproducible ids: the n-th id drawn depends only on `seed` and n.
+pub fn seeded(seed: i64) -> Ids { Seeded(atomic.new(0), seed) }
+
+fn mix(x: u64) -> u64 {
+    // the splitmix64 finalizer
+    let mut z = x +% 11400714819323198485
+    z = (z ^ (z >> 30)) *% 13787848793156543929
+    z = (z ^ (z >> 27)) *% 10723151780598845931
+    z ^ (z >> 31)
+}
+
+fn u64_bytes(v: u64) -> List[u8] {
+    let mut o: List[u8] = List.new()
+    let mut k: i64 = 7
+    while k >= 0 {
+        o.push(((v >> ((k * 8) as u64)) & 255) as u8)
+        k -= 1
+    }
+    o
+}
+
+/// `n` bytes of id from `src` as 2n lowercase hex bytes, never all zeros.
+pub fn new_id(src: Ids, n: usize) -> List[u8] uses io {
+    let mut raw: List[u8] = List.new()
+    match src {
+        Os => {
+            match random.bytes(n as i64) {
+                Ok(b) => { raw = b }
+                Err(e) => {}
+            }
+        }
+        Seeded(c, seed) => {
+            let k = c.add(1, atomic.Relaxed) + 1
+            // the seed is mixed first, so that seeds next to each other do not give shifted copies of one sequence
+            let mut x = mix(mix(seed as u64) +% (k as u64))
+            while raw.len() < n {
+                bytes.append(inout raw, u64_bytes(x))
+                x = mix(x)
+            }
+            raw = bytes.slice(raw, 0, n)
+        }
+    }
+    // an all-zero id is invalid; a random source that fails or returns zeros is as good as never
+    let mut zero = raw.len() < n
+    if !zero {
+        zero = true
+        for b in raw {
+            if b != 0 { zero = false }
+        }
+    }
+    if zero {
+        raw = List.new()
+        for i in 0..n { raw.push(1) }
+    }
+    encoding.hex(raw).bytes()
+}
+
+/// Where a span's times come from: the system's clocks, or a counter (the n-th reading is
+/// `start_ns + n * step_ns`: for tests). Copies of a stepping clock share the counter.
+pub type Clock = | System | Steps(counter: atomic.Atomic, start_ns: i64, step_ns: i64)
+
+/// The system's clocks (the default): a span starts at the wall clock's time, and its events
+/// and its end are that start plus what the monotonic clock measured since.
+pub fn system_clock() -> Clock { System }
+
+/// A clock for tests: the first reading is `start_ns`, each later one `step_ns` more.
+pub fn steps(start_ns: i64, step_ns: i64) -> Clock { Steps(atomic.new(0), start_ns, step_ns) }
+
+/// A reading of a clock: wall-clock and monotonic nanoseconds.
+type Reading = { wall: i64, mono: i64 }
+
+fn read(c: Clock) -> Reading uses clock {
+    match c {
+        System => Reading(time.wall_ns(), time.mono_ns())
+        Steps(n, start, step) => {
+            let t = start + n.add(1, atomic.Relaxed) * step
+            Reading(t, t)
+        }
+    }
+}
+
+/// What decides for a trace's first span, or for every span when `parent` is false.
+pub type Rule = | On | Off | Ratio(bound: u64)
+
+/// A sampler: `rule` decides by itself, and with `parent` a span that has a parent takes the
+/// parent's decision instead.
+pub type Sampler = { rule: Rule, parent: bool }
+
+/// Every span is sampled.
+pub fn always_on() -> Sampler { Sampler(On, false) }
+
+/// No span is sampled.
+pub fn always_off() -> Sampler { Sampler(Off, false) }
+
+/// About `r` of all traces are sampled (0.0 none, 1.0 all), chosen by the trace id alone: the
+/// last 8 bytes of the id, as a number, are below `r` of their range. Every span of a trace,
+/// in every service that uses the same ratio, gets the same answer.
+pub fn ratio(r: f64) -> Sampler {
+    if !(r > 0.0) { return Sampler(Off, false) }
+    if r >= 1.0 { return Sampler(On, false) }
+    Sampler(Ratio((r * 9223372036854775808.0) as u64), false)
+}
+
+/// A span with a parent is sampled exactly when the parent is (local or remote); a span
+/// without one is decided by `root`.
+pub fn parent_based(root: Sampler) -> Sampler { Sampler(root.rule, true) }
+
+fn low_u64(trace_id: List[u8]) -> u64 {
+    let mut v: u64 = 0
+    let mut i: usize = 16
+    while i < 32 && i < trace_id.len() {
+        let c = trace_id[i]
+        let d: u64 = if c >= 97 { (c - 87) as u64 } else { (c - 48) as u64 }
+        v = (v << 4) | d
+        i += 1
+    }
+    v
+}
+
+impl Sampler {
+    /// Whether a span of trace `trace_id` under `parent` (`none()` for a first span) is sampled.
+    fn decide(self, parent: Context, trace_id: List[u8]) -> bool {
+        if self.parent && parent.is_valid() { return parent.sampled() }
+        match self.rule {
+            On => true
+            Off => false
+            Ratio(bound) => (low_u64(trace_id) >> 1) < bound
+        }
+    }
+}
+
+// ---- the tracer and its spans
+
+/// Starts spans and hands finished ones to its exporter. A tracer is a value: copies with
+/// the same seeded ids or stepping clock share their counters.
+pub type Tracer = {
+    out: Exporter,
+    sampler: Sampler,
+    ids: Ids,
+    clock: Clock,
+    scope: String,
+    max_attrs: usize,
+    max_events: usize,
+}
+
+/// A tracer that sends finished spans to `out`: OS-random ids, the system's clocks,
+/// `parent_based(always_on())`, at most 128 attributes and 128 events per span.
+pub fn tracer(out: Exporter) -> Tracer { Tracer(out, parent_based(always_on()), Os, System, String.from(""), 128, 128) }
+
+/// What a span that is being recorded holds until it ends.
+type State = { data: SpanData, mono0: i64, ended: bool }
+
+/// A span: a handle to it, in fact. Copies are the same span (an attribute set through one is
+/// set on the span; the first `end` ends it), so a span is handed to the work it describes and
+/// captured by the closures that run it. A span that is not sampled has a context and nothing
+/// else: its setters do nothing.
+pub type Span = { ctx: Context, tr: Tracer, st: Option[Mutex[State]] }
+
+impl Tracer {
+    fn with_sampler(self, s: Sampler) -> Tracer { Tracer(self.out, s, self.ids, self.clock, self.scope, self.max_attrs, self.max_events) }
+    fn with_ids(self, ids: Ids) -> Tracer { Tracer(self.out, self.sampler, ids, self.clock, self.scope, self.max_attrs, self.max_events) }
+    fn with_clock(self, c: Clock) -> Tracer { Tracer(self.out, self.sampler, self.ids, c, self.scope, self.max_attrs, self.max_events) }
+    fn with_exporter(self, out: Exporter) -> Tracer { Tracer(out, self.sampler, self.ids, self.clock, self.scope, self.max_attrs, self.max_events) }
+
+    /// The name spans of this tracer carry as their instrumentation scope (a library's or a
+    /// component's name; empty by default).
+    fn with_scope(self, name: str) -> Tracer { Tracer(self.out, self.sampler, self.ids, self.clock, String.from(name), self.max_attrs, self.max_events) }
+
+    /// The most attributes and events a span keeps; more are counted as dropped.
+    fn with_limits(self, max_attrs: usize, max_events: usize) -> Tracer { Tracer(self.out, self.sampler, self.ids, self.clock, self.scope, max_attrs, max_events) }
+
+    /// Starts the first span of a new trace.
+    fn root(self, name: str) -> Span uses io, clock { self.start_kind(name, Internal, none()) }
+
+    /// Starts a span under `parent`: a child in the parent's trace, or the first span of a new
+    /// trace when `parent` is `none()`.
+    fn start(self, name: str, parent: Context) -> Span uses io, clock { self.start_kind(name, Internal, parent) }
+
+    /// `start` with the span's kind.
+    fn start_kind(self, name: str, kind: Kind, parent: Context) -> Span uses io, clock { self.begin(String.from(name), kind, parent) }
+
+    /// `start_kind` with a name that is not a literal (a method and a route, a job's name).
+    fn begin(self, name: String, kind: Kind, parent: Context) -> Span uses io, clock {
+        let has_parent = parent.is_valid()
+        let trace_id = if has_parent { parent.trace_id.copy() } else { new_id(self.ids, 16) }
+        let span_id = new_id(self.ids, 8)
+        let sampled = self.sampler.decide(parent, trace_id)
+        let flags: u8 = if sampled { w3c.SAMPLED } else { 0 }
+        let state = if has_parent { parent.tracestate.copy() } else { List.new() }
+        let ctx = Context(trace_id, span_id, flags, state, false)
+        if !sampled { return Span(ctx, self, None) }
+        let now = read(self.clock)
+        let parent_id = if has_parent { parent.span_id.copy() } else { List.new() }
+        let data = SpanData(ctx, parent_id, has_parent && parent.remote, name, kind, now.wall, 0, List.new(), List.new(), Unset, 0, 0, self.scope.copy())
+        Span(ctx, self, Some(Mutex.new(State(data, now.mono, false))))
+    }
+}
+
+impl Span {
+    /// The span's context: what a child, another task or another process needs of it.
+    fn context(self) -> Context { self.ctx }
+
+    /// Whether the span is sampled and has not ended: whether a setter still has an effect.
+    fn is_recording(self) -> bool {
+        match self.st {
+            Some(m) => !m.get().ended
+            None => false
+        }
+    }
+
+    /// Starts a child span.
+    fn child(self, name: str) -> Span uses io, clock { self.tr.start_kind(name, Internal, self.ctx) }
+
+    /// Starts a child span of `kind`.
+    fn child_kind(self, name: str, kind: Kind) -> Span uses io, clock { self.tr.start_kind(name, kind, self.ctx) }
+
+    /// Runs `f` under a child span named `name` and ends the child when `f` returns.
+    fn scope[T](self, name: str, f: fn(Span) -> T) -> T uses io, clock {
+        let c = self.child(name)
+        let r = f(c)
+        c.end()
+        r
+    }
+
+    /// Renames the span (a server span learns its route after the handler ran).
+    fn set_name(self, name: String) {
+        match self.st {
+            Some(m) => {
+                m.modify(|inout s: State| -> () {
+                    if !s.ended { s.data.name = name }
+                })
+            }
+            None => {}
+        }
+    }
+
+    /// Sets the attribute `key` (replacing its value if it is set). Past the tracer's limit a
+    /// new key is counted as dropped.
+    fn set(self, key: str, value: Value) { self.set_attr(Attr(String.from(key), value)) }
+
+    fn text(self, key: str, value: String) { self.set(key, Text(value)) }
+    fn int(self, key: str, value: i64) { self.set(key, Int(value)) }
+    fn flag(self, key: str, value: bool) { self.set(key, Flag(value)) }
+    fn float(self, key: str, value: f64) { self.set(key, Float(value)) }
+
+    /// Sets every attribute of `a`.
+    fn set_all(self, a: Attrs) {
+        for x in a.list { self.set_attr(x) }
+    }
+
+    fn set_attr(self, a: Attr) {
+        let max = self.tr.max_attrs
+        match self.st {
+            Some(m) => {
+                m.modify(|inout s: State| -> () {
+                    if s.ended { return }
+                    let mut known = false
+                    for x in s.data.attrs {
+                        if x.key == a.key { known = true }
+                    }
+                    if s.data.attrs.len() >= max && !known {
+                        s.data.dropped_attrs += 1
+                        return
+                    }
+                    put(inout s.data.attrs, a.key.copy(), a.value.copy())
+                })
+            }
+            None => {}
+        }
+    }
+
+    /// Records that `name` happened now, with attributes (`tracing.attrs()` for none). Past the
+    /// tracer's limit the event is counted as dropped.
+    fn event(self, name: str, a: Attrs) uses clock {
+        let max = self.tr.max_events
+        match self.st {
+            Some(m) => {
+                if m.get().ended { return }
+                let now = read(self.tr.clock)
+                m.modify(|inout s: State| -> () {
+                    if s.ended { return }
+                    if s.data.events.len() >= max {
+                        s.data.dropped_events += 1
+                        return
+                    }
+                    s.data.events.push(Event(String.from(name), s.data.start_ns + (now.mono - s.mono0), a.list.copy()))
+                })
+            }
+            None => {}
+        }
+    }
+
+    /// Marks the span as having succeeded. (A span nobody marks stays `Unset`, which is the
+    /// usual end of work that did not fail.)
+    fn ok(self) { self.set_status(Okay) }
+
+    /// Marks the span as failed, with what went wrong.
+    fn fail(self, message: String) { self.set_status(Failed(message)) }
+
+    fn set_status(self, st: Status) {
+        match self.st {
+            Some(m) => {
+                m.modify(|inout s: State| -> () {
+                    if !s.ended { s.data.status = st }
+                })
+            }
+            None => {}
+        }
+    }
+
+    /// Ends the span and hands it to the tracer's exporter. Later calls, through any copy, do
+    /// nothing, and so do setters after it.
+    fn end(self) uses clock {
+        match self.st {
+            Some(m) => {
+                if m.get().ended { return }
+                let now = read(self.tr.clock)
+                let done = m.modify(|inout s: State| -> Option[SpanData] {
+                    if s.ended { return None }
+                    s.ended = true
+                    let mut end = s.data.start_ns + (now.mono - s.mono0)
+                    if end < s.data.start_ns { end = s.data.start_ns }
+                    s.data.end_ns = end
+                    Some(s.data.copy())
+                })
+                match done {
+                    Some(d) => {
+                        let out = self.tr.out
+                        out(d)
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+}

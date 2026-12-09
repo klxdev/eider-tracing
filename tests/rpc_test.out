@@ -1,0 +1,84 @@
+-- a call: client span, traceparent on the wire, server span named by the method
+value 42
+[server] math.add kind=server span=c687d462a50bc89a parent=b58fff5b44204d96 remote=true status=Unset
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.method = Text("math.add")
+  rpc.jsonrpc.request_id = Text("1")
+[client] math.add kind=client span=b58fff5b44204d96 parent=1f6f6c8decc13e92 remote=false status=Unset
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.method = Text("math.add")
+  rpc.jsonrpc.request_id = Text("1")
+one trace: true
+the server's parent is the client span: true
+the client span's parent is the job: true
+-- an error reply fails both spans; the caller still gets the fault
+fault out of stock
+[server] stock.take kind=server span=39c603df0700d30d parent=f5468100698e7544 remote=true status=Failed("out of stock")
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.method = Text("stock.take")
+  rpc.jsonrpc.request_id = Text("2")
+  rpc.jsonrpc.error_code = Int(-32001)
+  rpc.jsonrpc.error_message = Text("out of stock")
+[client] stock.take kind=client span=f5468100698e7544 parent=1f6f6c8decc13e92 remote=false status=Failed("out of stock")
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.method = Text("stock.take")
+  rpc.jsonrpc.request_id = Text("2")
+  rpc.jsonrpc.error_code = Int(-32001)
+  rpc.jsonrpc.error_message = Text("out of stock")
+-- an unknown method
+fault Method not found
+[server] nope Failed("Method not found")
+[client] nope Failed("Method not found")
+-- a notification: no id, no reply
+Ok(true)
+[server] log kind=server span=939c60723e68cb42 parent=6fa9e1c74e1387f5 remote=true status=Unset
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.method = Text("log")
+[client] log kind=client span=6fa9e1c74e1387f5 parent=1f6f6c8decc13e92 remote=false status=Unset
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.method = Text("log")
+-- a batch is one span; a string id; bodies that are not calls
+200
+200
+200
+200
+200
+[server] batch kind=server span=be65d68ea45b095d parent=b7ad6b7169203331 remote=true status=Unset
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.jsonrpc.batch_size = Int(2)
+[server] math.add kind=server span=cac1ea527640ae1d parent=b7ad6b7169203331 remote=true status=Unset
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.method = Text("math.add")
+  rpc.jsonrpc.request_id = Text("abc")
+[server] invalid request kind=server span=f84634659c952c14 parent=b7ad6b7169203331 remote=true status=Failed("Invalid Request")
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.jsonrpc.error_code = Int(-32600)
+  rpc.jsonrpc.error_message = Text("Invalid Request")
+[server] invalid request kind=server span=322bddd50542a7b6 parent=b7ad6b7169203331 remote=true status=Failed("Parse error")
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.jsonrpc.error_code = Int(-32700)
+  rpc.jsonrpc.error_message = Text("Parse error")
+[server] invalid request kind=server span=1f038df27ecf8870 parent=- remote=false status=Failed("Invalid Request")
+  rpc.system = Text("jsonrpc")
+  rpc.jsonrpc.version = Text("2.0")
+  rpc.jsonrpc.error_code = Int(-32600)
+  rpc.jsonrpc.error_message = Text("Invalid Request")
+-- not sampled: the body is not read for the span, the call works
+{"jsonrpc":"2.0","result":3,"id":5}
+0
+-- the server is gone: the call fails, and so does its span
+false
+false
+[client] math.add kind=client failed=true
+[client] log kind=client failed=true
+[client] retry kind=internal failed=false

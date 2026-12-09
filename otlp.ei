@@ -1,0 +1,366 @@
+//! tracing/otlp: finished spans to an OpenTelemetry collector over OTLP/HTTP with the JSON
+//! encoding (https://opentelemetry.io/docs/specs/otlp/, "OTLP/HTTP" and "JSON Protobuf
+//! Encoding"): a `POST` of an `ExportTraceServiceRequest` to `/v1/traces`, `Content-Type:
+//! application/json`.
+//!
+//!     let buf = tracing.buffer(2048)                      // ending a span only queues it
+//!     let tr = tracing.tracer(buf.exporter())
+//!     let ep = otlp.endpoint(net.ipv4(127, 0, 0, 1, 4318)).with_service("checkout")
+//!     let stop = task.root()
+//!     let sender = spawn(|| -> i32 { otlp.run(buf, ep, time.seconds(5), stop); 0 })
+//!     ...
+//!     stop.cancel()                                       // a last flush, then `run` returns
+//!
+//! `payload` builds the request body; `Endpoint.send` posts one batch; `flush` sends what a
+//! buffer holds, in batches of at most `max_batch` spans; `run` flushes every interval until
+//! its token is cancelled, then once more.
+//!
+//! The JSON is the Protobuf JSON mapping as OTLP changes it: field names in lowerCamelCase,
+//! `traceId`, `spanId` and `parentSpanId` as hex (not base64), 64-bit integers as decimal
+//! strings (`startTimeUnixNano`, `intValue`), enums as numbers (`kind`, `status.code`). All
+//! spans go in one `resourceSpans` entry (the endpoint's resource attributes), grouped into one
+//! `scopeSpans` entry per tracer scope name. `flags` is the W3C trace flags plus bit 8 ("the
+//! next bit is known") and bit 9 (the parent is in another process).
+//!
+//! Failures. A 200 is a success, whole or partial (`Receipt.rejected` spans were refused, with
+//! the collector's message; they are not sent again). 429, 502, 503 and 504 and a failure to
+//! connect or to read the response can be retried: `flush` puts the batch back in the buffer
+//! (which drops the newest spans past its size) and the next `flush` sends it again. Any other
+//! status is final: that batch and what the flush had not sent yet are dropped and counted. There is no backoff and no `Retry-After`
+//! handling beyond that: `run` simply tries again at its next interval.
+//!
+//! Limits: plain HTTP only (a collector on the same host or in the same pod; no TLS), JSON only
+//! (no binary Protobuf, no gzip), one connection per batch.
+
+import core.sys
+import std.bytes
+import std.net
+import std.task
+import std.time
+import json
+import http
+import http.client
+import tracing
+import tracing.jsonl
+
+/// Where spans are sent and what describes their source.
+pub type Endpoint = {
+    addr: net.Addr,
+    path: List[u8],
+    headers: List[http.Header],
+    resource: tracing.Attrs,
+    timeout: time.Duration,
+    max_batch: usize,
+}
+
+/// The collector at `addr`: path `/v1/traces`, no extra headers, an empty resource, 10 seconds
+/// per request, at most 512 spans per request.
+pub fn endpoint(addr: net.Addr) -> Endpoint {
+    Endpoint(addr, sys.lit("/v1/traces"), List.new(), tracing.attrs(), time.seconds(10), 512)
+}
+
+impl Endpoint {
+    fn with_path(self, path: str) -> Endpoint { Endpoint(self.addr, sys.lit(path), self.headers, self.resource, self.timeout, self.max_batch) }
+
+    /// A header every request carries (an API key, a tenant).
+    fn with_header(self, name: str, value: List[u8]) -> Endpoint {
+        let mut hs = self.headers.copy()
+        hs.push(http.Header(sys.lit(name), value))
+        Endpoint(self.addr, self.path, hs, self.resource, self.timeout, self.max_batch)
+    }
+
+    /// The resource attributes: what produced the spans (`service.name`, `service.version`,
+    /// `deployment.environment.name`, ...).
+    fn with_resource(self, a: tracing.Attrs) -> Endpoint { Endpoint(self.addr, self.path, self.headers, a, self.timeout, self.max_batch) }
+
+    /// Sets the resource attribute `service.name`.
+    fn with_service(self, name: str) -> Endpoint { self.with_resource(self.resource.text("service.name", String.from(name))) }
+
+    fn with_timeout(self, d: time.Duration) -> Endpoint { Endpoint(self.addr, self.path, self.headers, self.resource, d, self.max_batch) }
+
+    fn with_max_batch(self, n: usize) -> Endpoint { Endpoint(self.addr, self.path, self.headers, self.resource, self.timeout, n) }
+
+    /// The request for `spans`: a `POST` with the JSON body and the endpoint's headers.
+    fn request(self, spans: List[tracing.SpanData]) -> http.Request {
+        let mut req = http.request("POST", self.path.copy())
+        req.set_header("Content-Type", sys.lit("application/json"))
+        for h in self.headers { req.headers.push(h) }
+        req.body = payload(self.resource, spans)
+        req.keep_alive = false
+        req
+    }
+
+    /// Sends `spans` as one request and reads the collector's answer.
+    fn send(self, spans: List[tracing.SpanData]) -> Result[Receipt, Failure] uses net, io, clock {
+        let dl = time.after(self.timeout)
+        let resp = match client.fetch(self.addr, self.request(spans), dl) {
+            Ok(r) => r
+            Err(why) => { return Err(Failure(0, why, true)) }
+        }
+        receipt(resp)
+    }
+}
+
+/// What the collector said of a batch it accepted: how many spans it refused, and why.
+pub type Receipt = { rejected: i64, message: String }
+
+/// A batch that was not accepted: the HTTP status (0 when there was no response), what went
+/// wrong, and whether sending the same batch again later can succeed.
+pub type Failure = { status: i32, message: String, retry: bool }
+
+fn text(b: List[u8]) -> String { String.from_bytes(b).unwrap_or(String.from("")) }
+
+/// Reads an OTLP/HTTP response: a 200 is a `Receipt` (its `partialSuccess`, if any), anything
+/// else a `Failure` (429, 502, 503 and 504 can be retried).
+pub fn receipt(resp: http.Response) -> Result[Receipt, Failure] {
+    if resp.status == 200 {
+        let mut out = Receipt(0, String.from(""))
+        match json.parse(resp.body) {
+            Ok(d) => {
+                match json.field(d, d.root, "partialSuccess") {
+                    Some(p) => {
+                        match json.field(d, p, "rejectedSpans") {
+                            Some(n) => {
+                                // an int64: a decimal string in the JSON mapping, a number from some collectors
+                                out.rejected = match json.as_int(d, n) {
+                                    Some(v) => v
+                                    None => bytes.parse_u64(json.as_str(d, n).unwrap_or(List.new())).unwrap_or(0) as i64
+                                }
+                            }
+                            None => {}
+                        }
+                        match json.field(d, p, "errorMessage") {
+                            Some(m) => { out.message = text(json.as_str(d, m).unwrap_or(List.new())) }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Err(e) => {}
+        }
+        return Ok(out)
+    }
+    let st = resp.status
+    let mut msg = String.from("HTTP status ")
+    msg.append(String.from_int(st as i64))
+    // the body of a failure is a google.rpc.Status: its message, when it parses
+    match json.parse(resp.body) {
+        Ok(d) => {
+            match json.field(d, d.root, "message") {
+                Some(m) => {
+                    msg.push_str(": ")
+                    msg.append(text(json.as_str(d, m).unwrap_or(List.new())))
+                }
+                None => {}
+            }
+        }
+        Err(e) => {}
+    }
+    Err(Failure(st, msg, st == 429 || st == 502 || st == 503 || st == 504))
+}
+
+// ---- the payload
+
+fn member(inout w: json.Writer, key: str, v: List[u8]) {
+    w.key(sys.lit(key))
+    w.string(v)
+}
+
+fn any_value(inout w: json.Writer, v: tracing.Value) {
+    w.begin_object()
+    match v {
+        tracing.Text(s) => member(inout w, "stringValue", s.bytes())
+        tracing.Int(n) => member(inout w, "intValue", bytes.from_i64(n))
+        tracing.Flag(b) => {
+            w.key(sys.lit("boolValue"))
+            w.bool(b)
+        }
+        tracing.Float(f) => {
+            w.key(sys.lit("doubleValue"))
+            w.sep()
+            bytes.append(inout w.out, jsonl.float_json(f))
+        }
+    }
+    w.end_object()
+}
+
+fn key_values(inout w: json.Writer, list: List[tracing.Attr]) {
+    w.begin_array()
+    for a in list {
+        w.begin_object()
+        member(inout w, "key", a.key.bytes())
+        w.key(sys.lit("value"))
+        any_value(inout w, a.value)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// The number of a span kind in OTLP (`SPAN_KIND_INTERNAL` 1 to `SPAN_KIND_CONSUMER` 5).
+pub fn kind_code(k: tracing.Kind) -> i64 {
+    match k {
+        tracing.Internal => 1
+        tracing.Server => 2
+        tracing.Client => 3
+        tracing.Producer => 4
+        tracing.Consumer => 5
+    }
+}
+
+fn span(inout w: json.Writer, s: tracing.SpanData) {
+    w.begin_object()
+    member(inout w, "traceId", s.ctx.trace_id.copy())
+    member(inout w, "spanId", s.ctx.span_id.copy())
+    if s.ctx.tracestate.len() > 0 { member(inout w, "traceState", s.ctx.tracestate.copy()) }
+    if s.parent_id.len() > 0 { member(inout w, "parentSpanId", s.parent_id.copy()) }
+    // the W3C flags, bit 8: bit 9 is meaningful, bit 9: the parent is remote
+    let mut flags: i64 = (s.ctx.flags as i64) + 256
+    if s.parent_remote { flags += 512 }
+    w.key(sys.lit("flags"))
+    w.int(flags)
+    member(inout w, "name", s.name.bytes())
+    w.key(sys.lit("kind"))
+    w.int(kind_code(s.kind))
+    member(inout w, "startTimeUnixNano", bytes.from_i64(s.start_ns))
+    member(inout w, "endTimeUnixNano", bytes.from_i64(s.end_ns))
+    if s.attrs.len() > 0 {
+        w.key(sys.lit("attributes"))
+        key_values(inout w, s.attrs)
+    }
+    if s.dropped_attrs > 0 {
+        w.key(sys.lit("droppedAttributesCount"))
+        w.int(s.dropped_attrs)
+    }
+    if s.events.len() > 0 {
+        w.key(sys.lit("events"))
+        w.begin_array()
+        for e in s.events {
+            w.begin_object()
+            member(inout w, "timeUnixNano", bytes.from_i64(e.time_ns))
+            member(inout w, "name", e.name.bytes())
+            if e.attrs.len() > 0 {
+                w.key(sys.lit("attributes"))
+                key_values(inout w, e.attrs)
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if s.dropped_events > 0 {
+        w.key(sys.lit("droppedEventsCount"))
+        w.int(s.dropped_events)
+    }
+    w.key(sys.lit("status"))
+    w.begin_object()
+    match s.status {
+        tracing.Unset => {}
+        tracing.Okay => {
+            w.key(sys.lit("code"))
+            w.int(1)
+        }
+        tracing.Failed(m) => {
+            if m.len() > 0 { member(inout w, "message", m.bytes()) }
+            w.key(sys.lit("code"))
+            w.int(2)
+        }
+    }
+    w.end_object()
+    w.end_object()
+}
+
+/// The body of an export request: an `ExportTraceServiceRequest` in JSON with `spans` under
+/// the resource `resource`, one `scopeSpans` entry per scope name in order of first use.
+pub fn payload(resource: tracing.Attrs, spans: List[tracing.SpanData]) -> List[u8] {
+    let mut scopes: List[String] = List.new()
+    for s in spans {
+        if !scopes.contains(s.scope) { scopes.push(s.scope.copy()) }
+    }
+    let mut w = json.writer()
+    w.begin_object()
+    w.key(sys.lit("resourceSpans"))
+    w.begin_array()
+    w.begin_object()
+    w.key(sys.lit("resource"))
+    w.begin_object()
+    if resource.list.len() > 0 {
+        w.key(sys.lit("attributes"))
+        key_values(inout w, resource.list)
+    }
+    w.end_object()
+    w.key(sys.lit("scopeSpans"))
+    w.begin_array()
+    for name in scopes {
+        w.begin_object()
+        w.key(sys.lit("scope"))
+        w.begin_object()
+        if name.len() > 0 { member(inout w, "name", name.bytes()) }
+        w.end_object()
+        w.key(sys.lit("spans"))
+        w.begin_array()
+        for s in spans {
+            if s.scope == name { span(inout w, s) }
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.out
+}
+
+// ---- sending a buffer
+
+/// What a `flush` did: spans the collector took, spans it refused or that a final failure
+/// lost, and the failure that stopped it early (the spans not sent are back in the buffer when
+/// it can be retried).
+pub type Flushed = { sent: i64, lost: i64, failure: Option[Failure] }
+
+/// Sends everything `buf` holds to `ep`, in batches (see the module comment for failures).
+pub fn flush(buf: tracing.Buffer, ep: Endpoint) -> Flushed uses net, io, clock {
+    let all = buf.take()
+    let mut out = Flushed(0, 0, None)
+    let mut at: usize = 0
+    while at < all.len() {
+        let mut batch: List[tracing.SpanData] = List.new()
+        let mut end = at + ep.max_batch
+        if ep.max_batch == 0 || end > all.len() { end = all.len() }
+        for i in at..end { batch.push(all[i].copy()) }
+        match ep.send(batch) {
+            Ok(r) => {
+                out.sent += ((end - at) as i64) - r.rejected
+                out.lost += r.rejected
+            }
+            Err(f) => {
+                if f.retry {
+                    let mut rest: List[tracing.SpanData] = List.new()
+                    for i in at..all.len() { rest.push(all[i].copy()) }
+                    buf.put_back(rest)
+                } else {
+                    out.lost += (all.len() - at) as i64
+                }
+                out.failure = Some(f)
+                return out
+            }
+        }
+        at = end
+    }
+    out
+}
+
+/// Flushes `buf` to `ep` every `every` until `stop` is cancelled, then once more, and returns
+/// the totals. Run it on a task of its own.
+pub fn run(buf: tracing.Buffer, ep: Endpoint, every: time.Duration, stop: task.Token) -> Flushed uses net, io, clock {
+    let mut total = Flushed(0, 0, None)
+    let mut done = false
+    while !done {
+        done = stop.wait(time.after(every))
+        let f = flush(buf, ep)
+        total.sent += f.sent
+        total.lost += f.lost
+        total.failure = f.failure
+    }
+    total
+}

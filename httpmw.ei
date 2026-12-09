@@ -1,0 +1,200 @@
+//! tracing/httpmw: tracing for eider-http servers and clients.
+//!
+//! Server. `server(tr, h)` wraps a handler that takes the request's span:
+//!
+//!     let app = httpmw.server(tr, |span: tracing.Span, req: http.Request| -> http.Response {
+//!         let db = span.child("load todo")
+//!         ...
+//!         db.end()
+//!         http.text(200, "ok")
+//!     })
+//!
+//! and `wrap(tr, h)` an ordinary `http.Handler` (a router's, say), whose handlers get the
+//! context from the request: `tr.start("load todo", httpmw.context(req))`.
+//!
+//! Each request is a span of kind server. It continues the trace of the request's
+//! `traceparent` (with its `tracestate`), or starts one when there is none or it is invalid.
+//! Its name is the method and the route (`GET /todos/:id`; eider-http's router reports the
+//! route) or the method alone when no route matched; its attributes are OpenTelemetry's for
+//! HTTP: `http.request.method`, `url.path`, `url.query` (when there is one), `http.route`
+//! (when a route matched), `http.response.status_code`, `client.address` (the peer, when the
+//! request came from a socket). A 5xx response fails the span. The span ends when the handler
+//! returns; a response that streams afterwards (SSE, WebSocket) is not covered.
+//!
+//! The request the handler sees carries the span's context the way eider-http's own
+//! middleware hands values down (`req.get_ctx`): `trace_id`, `span_id`, `traceparent` (naming
+//! this span) and `tracestate`. `middleware.access_fields` of eider-http puts that `trace_id`
+//! on access-log records.
+//!
+//! A handler that traps never returns, so its span is not ended and not exported. Put
+//! eider-http's `middleware.recover` inside the tracing layer (`httpmw.wrap(tr,
+//! middleware.recover(lg, h))`): the trap becomes a 500 and the span records it.
+//!
+//! Client. `inject(ctx, req)` sets `traceparent` and `tracestate` on a request about to be
+//! sent. `request(parent, inout conn, req, dl)` and `fetch(parent, addr, req, dl)` do the whole
+//! call under a span of kind client that is a child of `parent`: named by the method, with
+//! `http.request.method`, `url.path`, `server.address`, `server.port` and
+//! `http.response.status_code`; a 4xx or 5xx response or a failure to get one fails it. For
+//! eider-http's pooled client, add the headers yourself: `headers(ctx)` gives them.
+
+import core.sys
+import std.bytes
+import std.net
+import std.time
+import http
+import http.client
+import tracing
+
+/// A handler that is handed the span of the request it answers.
+pub type Traced = fn(tracing.Span, http.Request) -> http.Response
+
+fn text(b: List[u8]) -> String { String.from_bytes(b.copy()).unwrap_or(String.from("")) }
+
+/// The context a request's caller sent in `traceparent` and `tracestate` (`tracing.none()`
+/// when there is none or it is invalid). A `tracestate` sent as several headers is read as one.
+pub fn extract(req: http.Request) -> tracing.Context {
+    let mut state: List[List[u8]] = List.new()
+    for h in req.headers {
+        if http.eq_ci_s(h.name, "tracestate") { state.push(h.value.copy()) }
+    }
+    let mut sep: List[u8] = List.new()
+    sep.push(44)
+    let joined = if state.len() > 0 { Some(bytes.join(state, sep)) } else { None }
+    tracing.extract(req.header("traceparent"), joined)
+}
+
+/// The context of the span the tracing layer started for `req`, for a handler behind `wrap`:
+/// start children with `tr.start(name, httpmw.context(req))`. `tracing.none()` when the
+/// request did not pass through the layer.
+pub fn context(req: http.Request) -> tracing.Context {
+    let c = tracing.extract(req.get_ctx("traceparent"), req.get_ctx("tracestate"))
+    tracing.Context(c.trace_id, c.span_id, c.flags, c.tracestate, false)
+}
+
+/// The headers that carry `ctx` to another service: `traceparent`, and `tracestate` when
+/// there is one; none for `tracing.none()`.
+pub fn headers(ctx: tracing.Context) -> List[http.Header] {
+    let mut out: List[http.Header] = List.new()
+    if !ctx.is_valid() { return out }
+    out.push(http.Header(sys.lit("traceparent"), ctx.traceparent()))
+    if ctx.tracestate.len() > 0 { out.push(http.Header(sys.lit("tracestate"), ctx.tracestate.copy())) }
+    out
+}
+
+/// `req` with the headers of `ctx` (replacing any it has); unchanged for `tracing.none()`.
+pub fn inject(ctx: tracing.Context, req: http.Request) -> http.Request {
+    if !ctx.is_valid() { return req.copy() }
+    let mut r = req.copy()
+    r.headers = http.without(http.without(r.headers, sys.lit("traceparent")), sys.lit("tracestate"))
+    for h in headers(ctx) { r.headers.push(h) }
+    r
+}
+
+/// `req` with `ctx` in its request context (`trace_id`, `span_id`, `traceparent`, `tracestate`),
+/// where `context(req)` and eider-http's access log find it.
+pub fn with_context(req: http.Request, ctx: tracing.Context) -> http.Request {
+    let mut r = req.copy()
+    r.set_ctx("trace_id", ctx.trace_id.copy())
+    r.set_ctx("span_id", ctx.span_id.copy())
+    r.set_ctx("traceparent", ctx.traceparent())
+    if ctx.tracestate.len() > 0 { r.set_ctx("tracestate", ctx.tracestate.copy()) }
+    r
+}
+
+/// Traces every request `h` answers and hands `h` the request's span (see the module comment).
+pub fn server(tr: tracing.Tracer, h: Traced) -> http.Handler uses io, clock {
+    |req: http.Request| -> http.Response {
+        let span = tr.begin(text(req.method), tracing.Server, extract(req))
+        let r = with_context(req, span.context())
+        let resp = h(span, r)
+        if span.is_recording() {
+            span.text("http.request.method", text(req.method))
+            span.text("url.path", text(req.path))
+            if req.query.len() > 0 { span.text("url.query", text(req.query)) }
+            match resp.get_ctx("route") {
+                Some(route) => {
+                    span.text("http.route", text(route))
+                    let mut name = req.method.copy()
+                    name.push(32)
+                    bytes.append(inout name, route)
+                    span.set_name(text(name))
+                }
+                None => {}
+            }
+            if req.peer.len() > 0 { span.text("client.address", text(req.peer)) }
+            span.int("http.response.status_code", resp.status as i64)
+            if resp.status >= 500 {
+                let mut m = String.from("HTTP status ")
+                m.append(String.from_int(resp.status as i64))
+                span.fail(m)
+            }
+        }
+        span.end()
+        resp
+    }
+}
+
+/// Traces every request `h` answers; `h`'s handlers find the context with `context(req)`.
+pub fn wrap(tr: tracing.Tracer, h: http.Handler) -> http.Handler uses io, clock {
+    server(tr, |span: tracing.Span, req: http.Request| -> http.Response { h(req) })
+}
+
+/// `wrap` as an `http.Middleware`, for `middleware.chain`.
+pub fn layer(tr: tracing.Tracer) -> http.Middleware uses io, clock {
+    |h: http.Handler| -> http.Handler { wrap(tr, h) }
+}
+
+fn host_of(addr: net.Addr) -> List[u8] {
+    let t = net.text(addr)
+    if addr.port <= 0 { return t }
+    match bytes.rfind_byte(t, 58) {
+        Some(at) => bytes.slice(t, 0, at)
+        None => t
+    }
+}
+
+fn client_span(parent: tracing.Span, req: http.Request, addr: net.Addr) -> tracing.Span uses io, clock {
+    let span = parent.tr.begin(text(req.method), tracing.Client, parent.context())
+    if span.is_recording() {
+        span.text("http.request.method", text(req.method))
+        span.text("url.path", text(http.split_target(req.target.copy()).0))
+        span.text("server.address", text(host_of(addr)))
+        span.int("server.port", addr.port as i64)
+    }
+    span
+}
+
+fn finish(span: tracing.Span, got: Result[http.Response, String]) -> Result[http.Response, String] uses clock {
+    match got {
+        Ok(resp) => {
+            span.int("http.response.status_code", resp.status as i64)
+            if resp.status >= 400 {
+                let mut m = String.from("HTTP status ")
+                m.append(String.from_int(resp.status as i64))
+                span.fail(m)
+            }
+            span.end()
+            Ok(resp)
+        }
+        Err(why) => {
+            span.fail(why.copy())
+            span.end()
+            Err(why)
+        }
+    }
+}
+
+/// Sends `req` on `conn` under a client span that is a child of `parent`, with the span's
+/// `traceparent` (and the trace's `tracestate`) on the request.
+pub fn request(parent: tracing.Span, inout conn: client.Conn, req: http.Request, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
+    let span = client_span(parent, req, conn.addr)
+    let got = conn.request(inject(span.context(), req), dl)
+    finish(span, got)
+}
+
+/// `request` on a new connection to `addr`, closed afterwards (`client.fetch`).
+pub fn fetch(parent: tracing.Span, addr: net.Addr, req: http.Request, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
+    let span = client_span(parent, req, addr)
+    let got = client.fetch(addr, inject(span.context(), req), dl)
+    finish(span, got)
+}

@@ -1,0 +1,82 @@
+-- an incoming traceparent continues the trace; the outgoing request carries it
+200
+traceparent=00-0af7651916cd43dd8448eb211c80319c-bcd9dbb49673066b-01 tracestate=rojo=00f067aa0ba902b7
+[back] read shelf kind=internal trace=0af7651916cd43dd8448eb211c80319c span=9482d55a56af0c8c parent=e06dd043328bd285 remote=false state=[rojo=00f067aa0ba902b7] status=Unset
+[back] GET /stock/:sku kind=server trace=0af7651916cd43dd8448eb211c80319c span=e06dd043328bd285 parent=bcd9dbb49673066b remote=true state=[rojo=00f067aa0ba902b7] status=Unset
+  http.request.method = Text("GET")
+  url.path = Text("/stock/42")
+  http.route = Text("/stock/:sku")
+  client.address = (set)
+  http.response.status_code = Int(200)
+[front] GET kind=client trace=0af7651916cd43dd8448eb211c80319c span=bcd9dbb49673066b parent=86d6fd953217ae03 remote=false state=[rojo=00f067aa0ba902b7] status=Unset
+  http.request.method = Text("GET")
+  url.path = Text("/stock/42")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  http.response.status_code = Int(200)
+[front] GET kind=server trace=0af7651916cd43dd8448eb211c80319c span=86d6fd953217ae03 parent=b7ad6b7169203331 remote=true state=[rojo=00f067aa0ba902b7] status=Unset
+  http.request.method = Text("GET")
+  url.path = Text("/order")
+  url.query = Text("id=7")
+  client.address = (set)
+  http.response.status_code = Int(200)
+  event handler started
+one trace: true
+backend's parent is the front's client span: true
+the header the backend saw names that span: true
+-- no traceparent: the front starts a trace, the backend joins it
+4
+front is a root: true backend joined: true no tracestate sent: true
+-- the caller did not sample: nothing is recorded, the flag travels on
+0
+traceparent=00-0af7651916cd43dd8448eb211c80319c-
+-00 tracestate=none
+-- a failing backend: the client span and the backend's server span fail; the front answers 503
+503
+[back] GET /broken Failed("HTTP status 503") status_code=503
+[front] GET Failed("HTTP status 503") status_code=503
+[front] GET Failed("HTTP status 503") status_code=503
+-- the backend is gone: the client span fails with the reason
+true
+502
+[front] GET failed=true status_code=-
+[front] GET failed=true status_code=502
+true
+-- the layer alone: routes and names
+00-e17b6d147da182daa51a08e999e06950-a76d6b9f6ac9fd69-01 e17b6d147da182daa51a08e999e06950 a76d6b9f6ac9fd69 none
+201
+404
+500
+500
+GET /todos/:id | route=Some(Text("/todos/:id")) status_code=200 Unset
+POST /todos | route=Some(Text("/todos")) status_code=201 Unset
+GET | route=None status_code=404 Unset
+GET /boom | route=Some(Text("/boom")) status_code=500 Failed("HTTP status 500")
+GET | route=None status_code=500 Failed("HTTP status 500")
+-- the layer alone: what it accepts from a caller
+00-4bf92f3577b34da6a3ce929d0e0e4736-1ac36fc34d4092fb-01 4bf92f3577b34da6a3ce929d0e0e4736 1ac36fc34d4092fb congo=t61rcWkgMzE,rojo=00f067aa0ba902b7
+00-f4983fddd9ee386ed3c46dd32b94b957-640b59035446317f-01 f4983fddd9ee386ed3c46dd32b94b957 640b59035446317f none
+00-107a15a3b6e839086e737a21af74be73-1cc85886b9da04da-01 107a15a3b6e839086e737a21af74be73 1cc85886b9da04da none
+00-166ec3e2439ffdecba6378dd59e4bda8-74a368ecc8603048-01 166ec3e2439ffdecba6378dd59e4bda8 74a368ecc8603048 none
+00-2c61bddc4d3ddea764e56e909dd30dd6-3db22935194a805d-01 2c61bddc4d3ddea764e56e909dd30dd6 3db22935194a805d none
+GET /todos/:id trace=4bf92f3577b34da6a3ce929d0e0e4736 parent=00f067aa0ba902b7 remote=true
+GET /todos/:id trace=f4983fddd9ee386ed3c46dd32b94b957 parent= remote=false
+GET /todos/:id trace=107a15a3b6e839086e737a21af74be73 parent= remote=false
+GET /todos/:id trace=166ec3e2439ffdecba6378dd59e4bda8 parent= remote=false
+GET /todos/:id trace=2c61bddc4d3ddea764e56e909dd30dd6 parent= remote=false
+-- the layer alone: samplers
+-00
+0
+-01
+-00
+1
+-- inject and headers
+Accept: */*
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+tracestate: rojo=1
+3
+0
+1
+false
+-- eider-http's access log fields carry the trace id
+"e17b6d147da182daa51a08e999e06950"

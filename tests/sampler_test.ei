@@ -1,0 +1,106 @@
+// tracing: samplers (always on, always off, ratio by trace id, parent-based) and what a span
+// that is not sampled still does (it has a context to propagate and exports nothing)
+import core.sys
+import std.io
+import tracing
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+fn remote(sampled: bool) -> tracing.Context {
+    let flags = if sampled { "01" } else { "00" }
+    let mut v = lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-")
+    for b in lit(flags) { v.push(b) }
+    tracing.extract(Some(v), None)
+}
+
+fn count(tr: tracing.Tracer, c: tracing.Collector, n: i32) -> usize uses io, clock {
+    c.clear()
+    for i in 0..n {
+        let s = tr.root("r")
+        let k = s.child("k")
+        k.end()
+        s.end()
+    }
+    c.len()
+}
+
+fn main() uses io, clock {
+    let c = tracing.collector()
+    let base = tracing.tracer(c.exporter()).with_ids(tracing.seeded(1)).with_clock(tracing.steps(0, 1))
+
+    print("-- decisions: (no parent, sampled parent, unsampled parent)")
+    let tid = lit("0af7651916cd43dd8448eb211c80319c")
+    for (name, s) in [("always_on", tracing.always_on()), ("always_off", tracing.always_off()), ("parent_based(always_on)", tracing.parent_based(tracing.always_on())), ("parent_based(always_off)", tracing.parent_based(tracing.always_off()))] {
+        print("{name}: {s.decide(tracing.none(), tid)} {s.decide(remote(true), tid)} {s.decide(remote(false), tid)}")
+    }
+
+    print("-- ratio: by the last 8 bytes of the trace id")
+    let low = lit("ffffffffffffffff0000000000000001")
+    let mid = lit("00000000000000007fffffffffffffff")
+    let high = lit("0000000000000000ffffffffffffffff")
+    for r in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let s = tracing.ratio(r)
+        print("ratio({r}): low={s.decide(tracing.none(), low)} mid={s.decide(tracing.none(), mid)} high={s.decide(tracing.none(), high)}")
+    }
+    print(tracing.ratio(-1.0).decide(tracing.none(), low))
+    print(tracing.ratio(7.0).decide(tracing.none(), high))
+    print(tracing.ratio(0.0 / 0.0).decide(tracing.none(), low))
+    // a ratio alone ignores the parent's flag; under parent_based the parent wins
+    print(tracing.ratio(0.5).decide(remote(false), low))
+    print(tracing.parent_based(tracing.ratio(0.5)).decide(remote(false), low))
+    print(tracing.parent_based(tracing.ratio(0.5)).decide(remote(true), high))
+
+    print("-- ratio over 2000 seeded traces (a span and its child each): whole traces, about the ratio")
+    for r in [0.0, 0.1, 0.5, 0.9, 1.0] {
+        let n = count(base.with_ids(tracing.seeded(42)).with_sampler(tracing.ratio(r)), c, 2000)
+        let near = (n as f64) / 4000.0
+        print("ratio({r}): spans even={n % 2 == 0} within 0.03={near > r - 0.03 && near < r + 0.03}")
+    }
+    print(count(base.with_sampler(tracing.parent_based(tracing.ratio(0.5))), c, 2000) % 2)
+
+    print("-- a span that is not sampled")
+    c.clear()
+    let off = base.with_sampler(tracing.always_off())
+    let s = off.root("quiet")
+    print(s.is_recording())
+    print(s.context().is_valid())
+    print(s.context().sampled())
+    print(s.context().traceparent().len())
+    s.text("k", String.from("v"))
+    s.event("e", tracing.attrs())
+    s.fail(String.from("x"))
+    let kid = s.child("quiet child")
+    print(kid.context().trace_id == s.context().trace_id)
+    print(kid.context().span_id == s.context().span_id)
+    kid.end()
+    s.end()
+    print(c.len())
+
+    print("-- parent-based: a remote parent decides")
+    let pb = base
+    let a = pb.start("joined, sampled", remote(true))
+    let b = pb.start("joined, not sampled", remote(false))
+    print(a.is_recording())
+    print(b.is_recording())
+    io.outln(b.context().traceparent().slice(0, 36))
+    io.outln(b.context().traceparent().slice(52, 55))
+    let grandchild = b.child("still not sampled")
+    print(grandchild.is_recording())
+    a.end()
+    b.end()
+    grandchild.end()
+    print(c.len())
+    print(c.spans()[0].name)
+    print(c.spans()[0].parent_remote)
+    io.outln(c.spans()[0].parent_id)
+
+    print("-- always_on overrides an unsampled parent; always_off a sampled one")
+    c.clear()
+    let on = base.with_sampler(tracing.always_on()).start("forced", remote(false))
+    print(on.context().sampled())
+    on.end()
+    let never = base.with_sampler(tracing.always_off()).start("refused", remote(true))
+    print(never.context().sampled())
+    never.end()
+    print(c.len())
+}

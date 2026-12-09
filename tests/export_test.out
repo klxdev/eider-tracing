@@ -1,0 +1,81 @@
+-- JSON lines
+{"name":"SELECT todos","trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"dfd64551e2e186eb","parent_id":"27e8ac81e7bc3b89","kind":"client","start":"2026-11-01T12:34:56.79Z","duration_ns":1000000,"status":"error","error":"connection reset","scope":"shop","tracestate":"rojo=00f067aa0ba902b7"}
+{"name":"background","trace_id":"f53a29a2695577c0d0ac2efad2a1e5d0","span_id":"1b4c1de5e260702b","kind":"internal","start":"2026-11-01T12:34:56.792Z","duration_ns":2000000,"status":"ok","attributes":{"a":1},"dropped_attributes":2,"dropped_events":1}
+{"name":"GET /todos/:id","trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"27e8ac81e7bc3b89","parent_id":"b7ad6b7169203331","kind":"server","start":"2026-11-01T12:34:56.788Z","duration_ns":8000000,"status":"unset","scope":"shop","tracestate":"rojo=00f067aa0ba902b7","attributes":{"http.request.method":"GET","http.response.status_code":200,"cache.hit":false,"load":0.75,"note":"quote \" backslash \\ newline \n tab \t café"},"events":[{"name":"cache miss","time":"2026-11-01T12:34:56.789Z","attributes":{"key":"todo:7","shard":3}},{"name":"done","time":"2026-11-01T12:34:56.795Z"}]}
+-- the stdout exporter writes the same line
+{"name":"dev","trace_id":"86d6fd953217ae03d5159b73432a2795","span_id":"bcd9dbb49673066b","kind":"internal","start":"1970-01-01T00:00:00Z","duration_ns":1500,"status":"unset"}
+1970-01-01T00:00:00Z
+2026-11-01T12:34:56.789000001Z
+1.5
+"NaN"
+"Infinity"
+"-Infinity"
+-- the OTLP body
+{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"todos"}},{"key":"service.version","value":{"stringValue":"1.2.3"}},{"key":"process.pid","value":{"intValue":"4711"}}]},"scopeSpans":[{"scope":{"name":"shop"},"spans":[{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"dfd64551e2e186eb","traceState":"rojo=00f067aa0ba902b7","parentSpanId":"27e8ac81e7bc3b89","flags":257,"name":"SELECT todos","kind":3,"startTimeUnixNano":"1793536496790000000","endTimeUnixNano":"1793536496791000000","status":{"message":"connection reset","code":2}},{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"27e8ac81e7bc3b89","traceState":"rojo=00f067aa0ba902b7","parentSpanId":"b7ad6b7169203331","flags":769,"name":"GET /todos/:id","kind":2,"startTimeUnixNano":"1793536496788000000","endTimeUnixNano":"1793536496796000000","attributes":[{"key":"http.request.method","value":{"stringValue":"GET"}},{"key":"http.response.status_code","value":{"intValue":"200"}},{"key":"cache.hit","value":{"boolValue":false}},{"key":"load","value":{"doubleValue":0.75}},{"key":"note","value":{"stringValue":"quote \" backslash \\ newline \n tab \t café"}}],"events":[{"timeUnixNano":"1793536496789000000","name":"cache miss","attributes":[{"key":"key","value":{"stringValue":"todo:7"}},{"key":"shard","value":{"intValue":"3"}}]},{"timeUnixNano":"1793536496795000000","name":"done"}],"status":{}}]},{"scope":{},"spans":[{"traceId":"f53a29a2695577c0d0ac2efad2a1e5d0","spanId":"1b4c1de5e260702b","flags":257,"name":"background","kind":1,"startTimeUnixNano":"1793536496792000000","endTimeUnixNano":"1793536496794000000","attributes":[{"key":"a","value":{"intValue":"1"}}],"droppedAttributesCount":2,"droppedEventsCount":1,"status":{"code":1}}]}]}]}
+-- read back: the names and encodings the specification gives
+resourceSpans
+resource scopeSpans
+resource.attributes.0 = {"key":"service.name","value":{"stringValue":"todos"}}
+resource.attributes.2.value = {"intValue":"4711"}
+2
+0.scope = {"name":"shop"}
+1.scope = {}
+traceId spanId traceState parentSpanId flags name kind startTimeUnixNano endTimeUnixNano attributes events status
+traceId = "0af7651916cd43dd8448eb211c80319c"
+spanId = "27e8ac81e7bc3b89"
+parentSpanId = "b7ad6b7169203331"
+traceState = "rojo=00f067aa0ba902b7"
+flags = 769
+name = "GET /todos/:id"
+kind = 2
+startTimeUnixNano = "1793536496788000000"
+endTimeUnixNano = "1793536496796000000"
+attributes.1 = {"key":"http.response.status_code","value":{"intValue":"200"}}
+attributes.2.value = {"boolValue":false}
+attributes.3.value = {"doubleValue":0.75}
+events.0 = {"timeUnixNano":"1793536496789000000","name":"cache miss","attributes":[{"key":"key","value":{"stringValue":"todo:7"}},{"key":"shard","value":{"intValue":"3"}}]}
+status = {}
+name = "SELECT todos"
+kind = 3
+parentSpanId = "27e8ac81e7bc3b89"
+flags = 257
+status = {"message":"connection reset","code":2}
+attributes: absent
+traceId spanId flags name kind startTimeUnixNano endTimeUnixNano attributes droppedAttributesCount droppedEventsCount status
+parentSpanId: absent
+flags = 257
+kind = 1
+attributes = [{"key":"a","value":{"intValue":"1"}}]
+droppedAttributesCount = 2
+droppedEventsCount = 1
+status = {"code":1}
+4
+5
+-- no spans, no resource
+{"resourceSpans":[{"resource":{},"scopeSpans":[]}]}
+-- over HTTP to a collector on the loopback
+accepted, rejected=0
+POST
+/v1/traces
+application/json
+secret
+true
+-- partial success, a status to retry, a final status, an answer that is not JSON
+accepted, rejected=2 message=[two spans are too old]
+accepted, rejected=1 message=[]
+failed: status=503 retry=true [HTTP status 503: collector is restarting]
+failed: status=429 retry=true [HTTP status 429]
+failed: status=400 retry=false [HTTP status 400: bad request]
+accepted, rejected=0 message=[]
+-- a buffer: flush in batches, keep the batch after a status to retry, drop it after a final one
+queued=5 dropped=2
+sent=5 lost=0 failed=false requests=3 queued=0
+sent=2 lost=0 retry=true queued=1
+sent=0 lost=1 retry=false queued=0
+sent=0 lost=0 failed=false
+-- run: flushes until its token is cancelled, then once more
+true
+2
+0
+-- nobody listens: a failure to retry, the spans stay queued
+sent=0 status=0 retry=true queued=1

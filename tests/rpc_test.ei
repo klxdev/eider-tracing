@@ -1,0 +1,130 @@
+// tracing/rpcmw end to end, in one process: a JSON-RPC server (eider-rpc's dispatch table
+// behind rpcmw.server) on the loopback and a client calling it with rpcmw.call. The client
+// span's traceparent travels in the HTTP request; the server span continues it and is named
+// by the method. Then error replies, a notification, a batch, a body that is not a call.
+import core.sys
+import std.bytes
+import std.io
+import std.net
+import std.task
+import std.time
+import json
+import http
+import http.client
+import http.server
+import rpc.jsonrpc
+import rpc.client as rpcclient
+import tracing
+import tracing.rpcmw
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+fn id(b: List[u8]) -> String { String.from_bytes(b.copy()).unwrap() }
+
+fn show(s: tracing.SpanData) uses io {
+    let parent = if s.parent_id.len() > 0 { id(s.parent_id) } else { String.from("-") }
+    print("[{s.scope}] {s.name} kind={tracing.kind_name(s.kind)} span={s.ctx.span_id_text()} parent={parent} remote={s.parent_remote} status={s.status}")
+    for a in s.attrs { print("  {a.key} = {a.value}") }
+}
+
+fn methods() -> jsonrpc.Table {
+    let mut t = jsonrpc.table()
+    t.add("math.add", |p: jsonrpc.Params| -> Result[List[u8], jsonrpc.Error] {
+        Ok(jsonrpc.int(p.int(0, "a")? + p.int(1, "b")?))
+    })
+    t.add("stock.take", |p: jsonrpc.Params| -> Result[List[u8], jsonrpc.Error] {
+        Err(jsonrpc.error(-32001, "out of stock"))
+    })
+    t.add("log", |p: jsonrpc.Params| -> Result[List[u8], jsonrpc.Error] { Ok(jsonrpc.nothing()) })
+    t
+}
+
+fn show_reply(r: Result[rpcclient.Reply, String]) uses io {
+    match r {
+        Ok(rpcclient.Value(d, n)) => io.outln(bytes.concat(lit("value "), json.write(d, n)))
+        Ok(rpcclient.Fault(e)) => io.outln(bytes.concat(lit("fault "), e.message))
+        Err(why) => print("failed: {why}")
+    }
+}
+
+fn post(addr: net.Addr, body: str, traceparent: str) -> http.Response uses io, clock, net {
+    let mut req = http.request("POST", lit("/rpc"))
+    req.set_header("Content-Type", lit("application/json"))
+    if traceparent.len() > 0 { req.set_header("traceparent", lit(traceparent)) }
+    req.body = lit(body)
+    client.fetch(addr, req, time.after_ms(5000)).unwrap()
+}
+
+fn main() uses io, clock, net, threads {
+    let c = tracing.collector()
+    let clock = tracing.steps(0, 1)
+    let tr_srv = tracing.tracer(c.exporter()).with_ids(tracing.seeded(11)).with_clock(clock).with_scope("server")
+    let tr_cli = tracing.tracer(c.exporter()).with_ids(tracing.seeded(12)).with_clock(clock).with_scope("client")
+    let mut cfg = server.config()
+    cfg.log = None
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let tok = task.root()
+    let (t2, s2) = (tok, srv)
+    let app = rpcmw.server(tr_srv, methods())
+    let th = spawn(|| -> server.Stats { s2.serve(app, t2).unwrap() })
+    let addr = net.ipv4(127, 0, 0, 1, srv.port())
+
+    print("-- a call: client span, traceparent on the wire, server span named by the method")
+    let job = tr_cli.root("nightly job")
+    let mut conn = client.connect(addr, time.after_ms(5000)).unwrap()
+    show_reply(rpcmw.call(job, inout conn, "/rpc", "math.add", lit("[40,2]"), 1, time.after_ms(5000)))
+    for s in c.spans() { show(s) }
+    let s0 = c.spans()
+    print("one trace: {s0[0].ctx.trace_id == job.context().trace_id && s0[1].ctx.trace_id == job.context().trace_id}")
+    print("the server's parent is the client span: {s0[0].parent_id == s0[1].ctx.span_id}")
+    print("the client span's parent is the job: {s0[1].parent_id == job.context().span_id}")
+
+    print("-- an error reply fails both spans; the caller still gets the fault")
+    c.clear()
+    show_reply(rpcmw.call(job, inout conn, "/rpc", "stock.take", lit("{{\"sku\":\"x\"}}"), 2, time.after_ms(5000)))
+    for s in c.spans() { show(s) }
+
+    print("-- an unknown method")
+    c.clear()
+    show_reply(rpcmw.call(job, inout conn, "/rpc", "nope", List.new(), 3, time.after_ms(5000)))
+    for s in c.spans() { print("[{s.scope}] {s.name} {s.status}") }
+
+    print("-- a notification: no id, no reply")
+    c.clear()
+    print(rpcmw.notify(job, inout conn, "/rpc", "log", lit("[\"hello\"]"), time.after_ms(5000)))
+    for s in c.spans() { show(s) }
+
+    job.end()
+
+    print("-- a batch is one span; a string id; bodies that are not calls")
+    c.clear()
+    let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    print(post(addr, "[{{\"jsonrpc\":\"2.0\",\"method\":\"math.add\",\"params\":[1,2],\"id\":1}},{{\"jsonrpc\":\"2.0\",\"method\":\"log\"}}]", tp).status)
+    print(post(addr, "{{\"jsonrpc\":\"2.0\",\"method\":\"math.add\",\"params\":[1,2],\"id\":\"abc\"}}", tp).status)
+    print(post(addr, "{{\"jsonrpc\":\"2.0\",\"method\":7,\"id\":1}}", tp).status)
+    print(post(addr, "not json", tp).status)
+    print(post(addr, "42", "").status)
+    for s in c.spans() { show(s) }
+
+    print("-- not sampled: the body is not read for the span, the call works")
+    c.clear()
+    let r = post(addr, "{{\"jsonrpc\":\"2.0\",\"method\":\"math.add\",\"params\":[1,2],\"id\":5}}", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00")
+    io.outln(r.body)
+    print(c.len())
+
+    print("-- the server is gone: the call fails, and so does its span")
+    tok.cancel()
+    let stats = th.join()
+    c.clear()
+    let again = tr_cli.root("retry")
+    print(rpcmw.call(again, inout conn, "/rpc", "math.add", lit("[1,2]"), 1, time.after_ms(2000)).is_ok())
+    print(rpcmw.notify(again, inout conn, "/rpc", "log", List.new(), time.after_ms(2000)).is_ok())
+    again.end()
+    for s in c.spans() {
+        let failed = match s.status {
+            tracing.Failed(m) => m.len() > 0
+            _ => false
+        }
+        print("[{s.scope}] {s.name} kind={tracing.kind_name(s.kind)} failed={failed}")
+    }
+}

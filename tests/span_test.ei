@@ -1,0 +1,112 @@
+// tracing: a span's life (start, attributes, events, status, end), nesting, limits, and the
+// ids and times a test fixes (seeded ids, a stepping clock)
+import tracing
+import std.io
+
+fn show(s: tracing.SpanData) uses io {
+    let parent = if s.parent_id.len() > 0 { String.from_bytes(s.parent_id.copy()).unwrap() } else { String.from("-") }
+    print("{s.name} kind={tracing.kind_name(s.kind)} trace={s.ctx.trace_id_text()} span={s.ctx.span_id_text()} parent={parent} start={s.start_ns} end={s.end_ns} status={s.status}")
+    for a in s.attrs { print("  {a.key} = {a.value}") }
+    for e in s.events { print("  event {e.name} at {e.time_ns} {e.attrs}") }
+    if s.dropped_attrs > 0 || s.dropped_events > 0 { print("  dropped: {s.dropped_attrs} attributes, {s.dropped_events} events") }
+}
+
+fn main() uses io, clock {
+    let c = tracing.collector()
+    let tr = tracing.tracer(c.exporter()).with_ids(tracing.seeded(7)).with_clock(tracing.steps(1000, 10))
+
+    print("-- a root span with attributes, an event and a status")
+    let root = tr.root("checkout")
+    print(root.is_recording())
+    print(root.context().is_valid())
+    print(root.context().sampled())
+    root.text("user", String.from("ada"))
+    root.int("items", 3)
+    root.flag("gift", false)
+    root.float("total", 12.5)
+    root.int("items", 4)
+    root.event("priced", tracing.attrs().int("lines", 4).text("currency", String.from("EUR")))
+    root.set_all(tracing.attrs().text("region", String.from("eu")))
+    print(c.len())
+
+    print("-- children: the same trace, the parent's span id")
+    let pay = root.child_kind("charge card", tracing.Client)
+    let risk = pay.child("risk check")
+    risk.ok()
+    risk.end()
+    pay.fail(String.from("card declined"))
+    pay.end()
+    let total = root.scope("send receipt", |s: tracing.Span| -> i32 {
+        s.text("to", String.from("ada@example.org"))
+        41 + 1
+    })
+    print(total)
+    root.end()
+    for s in c.spans() { show(s) }
+
+    print("-- after the end: nothing changes, nothing is exported twice")
+    print(root.is_recording())
+    root.text("late", String.from("x"))
+    root.event("late", tracing.attrs())
+    root.end()
+    let copy = root
+    copy.end()
+    print(c.len())
+    print(c.spans()[3].attr("late").is_none())
+    print(c.spans()[3].attr("user"))
+    print(c.spans()[3].duration_ns())
+
+    print("-- a child of a span that ended is still in its trace")
+    c.clear()
+    let late = root.child("audit")
+    late.end()
+    show(c.spans()[0])
+
+    print("-- starting from a context")
+    c.clear()
+    let from_ctx = tr.start("resumed", root.context())
+    from_ctx.end()
+    let fresh = tr.start("fresh", tracing.none())
+    fresh.end()
+    for s in c.spans() { show(s) }
+    print(tracing.none().is_valid())
+    print(tracing.none().traceparent().len())
+
+    print("-- limits: attributes and events past them are counted")
+    c.clear()
+    let small = tr.with_limits(2, 1).with_scope("shop")
+    let s = small.root("limited")
+    s.int("a", 1)
+    s.int("b", 2)
+    s.int("c", 3)
+    s.int("a", 10)
+    s.event("one", tracing.attrs())
+    s.event("two", tracing.attrs())
+    s.end()
+    show(c.spans()[0])
+    print(c.spans()[0].scope)
+
+    print("-- tee and discard")
+    let other = tracing.collector()
+    let both = tr.with_exporter(tracing.tee(c.exporter(), tracing.tee(other.exporter(), tracing.discard())))
+    let t = both.root("twice")
+    t.end()
+    print(c.len())
+    print(other.len())
+
+    print("-- seeded ids repeat; OS ids are valid and differ")
+    let a = tracing.new_id(tracing.seeded(7), 16)
+    let b = tracing.new_id(tracing.seeded(7), 16)
+    let d = tracing.new_id(tracing.seeded(8), 16)
+    io.outln(a)
+    print(a == b)
+    print(a == d)
+    let o1 = tracing.new_id(tracing.os_ids(), 16)
+    let o2 = tracing.new_id(tracing.os_ids(), 8)
+    print(o1.len())
+    print(o2.len())
+    print(o1 == tracing.new_id(tracing.os_ids(), 16))
+    let real = tracing.tracer(tracing.discard()).root("real")
+    print(real.context().traceparent().len())
+    real.end()
+}

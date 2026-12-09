@@ -1,0 +1,184 @@
+// tracing/w3c: traceparent and tracestate against the examples of the W3C Trace Context
+// Recommendation and against malformed input; tracing.extract and Context.traceparent on top
+import core.sys
+import std.io
+import tracing
+import tracing.w3c
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+fn tp(s: str) uses io {
+    match w3c.parse_traceparent(lit(s)) {
+        Some(p) => {
+            let tid = String.from_bytes(p.trace_id.copy()).unwrap()
+            let pid = String.from_bytes(p.parent_id.copy()).unwrap()
+            print("ok   version={p.version} {tid} {pid} flags={p.flags} sampled={(p.flags & w3c.SAMPLED) == 1}")
+        }
+        None => print("none [{s}]")
+    }
+}
+
+fn ts(s: str) uses io {
+    match w3c.parse_tracestate(lit(s)) {
+        Some(t) => {
+            let mut l = lit("ok   ")
+            for b in String.from_int(t.len() as i64).bytes() { l.push(b) }
+            l.push(32)
+            l.push(91)
+            for b in t.format() { l.push(b) }
+            l.push(93)
+            io.outln(l)
+        }
+        None => print("none [{s}]")
+    }
+}
+
+fn repeat(s: str, n: usize) -> String {
+    let mut o = String.from("")
+    for i in 0..n { o.push_str(s) }
+    o
+}
+
+fn main() uses io {
+    print("-- traceparent: the specification's examples")
+    tp("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    tp("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    tp("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")
+    tp("00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01")
+    print("-- traceparent: flags are a bit field (only bit 0 is defined)")
+    tp("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-03")
+    tp("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-fe")
+    print("-- traceparent: a later version is read by its first four fields")
+    tp("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    tp("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-what-the-future-holds")
+    tp("cc-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-")
+    print("-- traceparent: malformed")
+    tp("")
+    tp("00")
+    tp("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331")
+    tp("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-1")
+    tp("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra")
+    tp("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-010")
+    tp("ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    tp("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01.extra")
+    tp("00-00000000000000000000000000000000-b7ad6b7169203331-01")
+    tp("00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01")
+    tp("00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01")
+    tp("00-0af7651916cd43dd8448eb211c80319c-B7AD6B7169203331-01")
+    tp("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-0G")
+    tp("0g-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    tp("00-0af7651916cd43dd8448eb211c80319-cb7ad6b7169203331-01")
+    tp("00_0af7651916cd43dd8448eb211c80319c_b7ad6b7169203331_01")
+    tp("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01 ")
+    tp(" 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    tp("00-0af7651916cd43dd8448eb211c80319z-b7ad6b7169203331-01")
+    print("-- traceparent: written back")
+    io.outln(w3c.format_traceparent(lit("0af7651916cd43dd8448eb211c80319c"), lit("b7ad6b7169203331"), 1))
+    io.outln(w3c.format_traceparent(lit("0af7651916cd43dd8448eb211c80319c"), lit("b7ad6b7169203331"), 0))
+    io.outln(w3c.format_traceparent(lit("0af7651916cd43dd8448eb211c80319c"), lit("b7ad6b7169203331"), 171))
+    print(w3c.valid_trace_id(lit("0af7651916cd43dd8448eb211c80319c")))
+    print(w3c.valid_trace_id(lit("0af7651916cd43dd")))
+    print(w3c.valid_span_id(lit("b7ad6b7169203331")))
+    print(w3c.valid_span_id(lit("0000000000000000")))
+
+    print("-- tracestate: the specification's examples")
+    ts("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")
+    ts("congo=ucfJifl5GOE,rojo=00f067aa0ba902b7")
+    ts("vendorname1=opaqueValue1,vendorname2=opaqueValue2")
+    ts("fw529a3039@dt=FW4;129;12345678")
+    ts("rojo=00f067aa0ba902b7")
+    print("-- tracestate: optional whitespace and empty members")
+    ts("rojo=1 ,\tcongo=2")
+    ts("rojo=1,,congo=2,")
+    ts("")
+    ts(" , ")
+    ts("a=value with spaces")
+    ts("a-b_c*d/e=1,0tenant@sys=2,t@s=x:y;z")
+    print("-- tracestate: malformed (the whole header is dropped)")
+    ts("rojo")
+    ts("=1")
+    ts("rojo=")
+    ts("Rojo=1")
+    ts("1rojo=1")
+    ts("ro jo=1")
+    ts("rojo=1,rojo=2")
+    ts("rojo=a=b")
+    ts("rojo=1,congo")
+    ts("tenant@=1")
+    ts("@sys=1")
+    ts("tenant@Sys=1")
+    ts("tenant@0sys=1")
+    ts("tenant@fifteen_chars_x=1")
+    ts("a@b@c=1")
+    ts("rojo=caf\u{e9}")
+    print("-- tracestate: sizes")
+    let k256 = repeat("k", 256)
+    let k257 = repeat("k", 257)
+    let v256 = repeat("v", 256)
+    let v257 = repeat("v", 257)
+    print(w3c.valid_key(k256.bytes()))
+    print(w3c.valid_key(k257.bytes()))
+    print(w3c.valid_value(v256.bytes()))
+    print(w3c.valid_value(v257.bytes()))
+    let mut t241 = repeat("t", 241)
+    t241.push_str("@fourteen_chars")
+    print(w3c.valid_key(t241.bytes()))
+    let mut t242 = repeat("t", 242)
+    t242.push_str("@s")
+    print(w3c.valid_key(t242.bytes()))
+    let mut many = String.from("")
+    for i in 0..32 {
+        if i > 0 { many.push_str(",") }
+        many.push_str("k")
+        many.append(String.from_int(i as i64))
+        many.push_str("=v")
+    }
+    print(w3c.parse_tracestate(many.bytes()).unwrap().len())
+    many.push_str(",k32=v")
+    print(w3c.parse_tracestate(many.bytes()).is_none())
+    print("-- tracestate: several headers are one list")
+    let mut hs: List[List[u8]] = List.new()
+    hs.push(lit("rojo=1"))
+    hs.push(lit("congo=2, kasai=3"))
+    io.outln(w3c.parse_tracestates(hs).unwrap().format())
+    print("-- tracestate: get, put (to the front), remove")
+    let st = w3c.parse_tracestate(lit("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")).unwrap()
+    io.outln(st.get("congo").unwrap())
+    print(st.get("kasai").is_none())
+    io.outln(st.put("congo", lit("ucfJifl5GOE")).unwrap().format())
+    io.outln(st.put("kasai", lit("new")).unwrap().format())
+    print(st.put("Bad", lit("x")).is_none())
+    print(st.put("ok", lit("a,b")).is_none())
+    io.outln(st.remove("rojo").format())
+    print(st.remove("rojo").remove("congo").format().len())
+    let full = w3c.parse_tracestate(many.bytes().slice(0, many.len() - 6)).unwrap()
+    let pushed = full.put("newest", lit("1")).unwrap()
+    print(pushed.len())
+    print(pushed.get("k31").is_none())
+    print(pushed.get("k30").is_some())
+    io.outln(w3c.tracestate().format())
+
+    print("-- tracing.extract: a caller's headers as a context")
+    let ctx = tracing.extract(Some(lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")), Some(lit("rojo=1 , congo=2")))
+    print(ctx.is_valid())
+    print(ctx.remote)
+    print(ctx.sampled())
+    print(ctx.trace_id_text())
+    print(ctx.span_id_text())
+    io.outln(ctx.tracestate)
+    io.outln(ctx.traceparent())
+    io.outln(ctx.state().get("congo").unwrap())
+    io.outln(ctx.with_state(ctx.state().put("congo", lit("3")).unwrap()).tracestate)
+    let unsampled = tracing.extract(Some(lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00")), None)
+    print(unsampled.sampled())
+    io.outln(unsampled.traceparent())
+    print("-- tracing.extract: an invalid tracestate is dropped, the trace kept")
+    let half = tracing.extract(Some(lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")), Some(lit("rojo=1,rojo=2")))
+    print(half.is_valid())
+    print(half.tracestate.len())
+    print("-- tracing.extract: no or an invalid traceparent is no context, whatever the tracestate")
+    print(tracing.extract(None, Some(lit("rojo=1"))).is_valid())
+    let bad = tracing.extract(Some(lit("00-00000000000000000000000000000000-b7ad6b7169203331-01")), Some(lit("rojo=1")))
+    print(bad.is_valid())
+    print(bad.tracestate.len())
+}

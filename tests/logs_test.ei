@@ -1,0 +1,80 @@
+// tracing/logs: eider-logging records carry the trace and span ids of the span they were
+// written under (as fields of a logger made for the span, and through eider-logging's context
+// hook for a logger that outlives spans), and finished spans as log records.
+import std.io
+import logging
+import tracing
+import tracing.logs
+
+fn show(mem: logging.Memory) uses io {
+    for l in mem.lines() { print(l) }
+    mem.clear()
+}
+
+fn main() uses io, clock, threads {
+    let mem = logging.memory()
+    let base = logging.to_memory(logging.Debug, mem).with(logging.fields().text("service", String.from("shop")))
+    let c = tracing.collector()
+    let tr = tracing.tracer(c.exporter()).with_ids(tracing.seeded(7)).with_clock(tracing.steps(0, 2500))
+
+    print("-- a logger for a span: every record has the span's ids")
+    let root = tr.root("checkout")
+    let lg = logs.with_span(base, root)
+    lg.info("priced", logging.fields().int("cents", 1250))
+    let pay = root.child("charge card")
+    logs.with_span(base, pay).warn("slow card network", logging.fields())
+    lg.info("still the root", logging.fields())
+    base.info("the base logger is unchanged", logging.fields())
+    show(mem)
+    let rec_lg = logging.to_memory(logging.Debug, mem)
+    logs.with_span(rec_lg, pay).info("x", logging.fields())
+    let rec = mem.records()[0]
+    print(rec.field("trace_id").unwrap() == "\"{root.context().trace_id_text()}\"")
+    print(rec.field("span_id").unwrap() == "\"{pay.context().span_id_text()}\"")
+    mem.clear()
+
+    print("-- in a task: the span and its logger travel together")
+    let (p2, b2) = (pay, base)
+    let t = spawn(|| -> i32 {
+        let s = p2.child("in a task")
+        logs.with_span(b2, s).info("from the task", logging.fields())
+        s.end()
+        0
+    })
+    let z = t.join()
+    show(mem)
+
+    print("-- a context: a remote parent's ids, the sampled flag")
+    let remote = tracing.extract(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00".bytes()), None)
+    logs.with_ids(base, remote).info("joined", logging.fields())
+    logs.with_ids(base, tracing.none()).info("no context, no ids", logging.fields())
+    show(mem)
+    print(logs.fields(tracing.none()).list.len())
+
+    print("-- the context hook: a long-lived logger asks for the context at every record")
+    let current = Mutex.new(tracing.none())
+    let cur = current
+    let hooked = logs.with_context(base, || -> tracing.Context { cur.get() })
+    hooked.info("before any span", logging.fields())
+    current.set(root.context())
+    hooked.info("under the root", logging.fields())
+    current.set(pay.context())
+    hooked.info("under the child", logging.fields().flag("ok", true))
+    current.set(tracing.none())
+    hooked.info("after", logging.fields())
+    show(mem)
+
+    print("-- a span that is not sampled still has ids to log")
+    let quiet = tr.with_sampler(tracing.always_off()).root("quiet")
+    logs.with_span(base, quiet).info("unsampled", logging.fields())
+    show(mem)
+
+    print("-- finished spans as log records")
+    let as_logs = tr.with_exporter(logs.exporter(base))
+    let s = as_logs.start_kind("GET /todos/:id", tracing.Server, tracing.extract(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".bytes()), None))
+    let k = s.child_kind("SELECT", tracing.Client)
+    k.fail(String.from("timeout"))
+    k.end()
+    s.end()
+    show(mem)
+}

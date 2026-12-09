@@ -1,0 +1,14 @@
+-- 200 spawned tasks, each parking twice
+19900
+spans=600 distinct ids=600 same trace=true task=200 inner=400 wrong parent=0 sum of i=19900 expected=19900
+true
+fan out: events=200 dropped=0
+-- a task group: children get the span from the closure that starts them
+20
+spans=40 distinct ids=40 same trace=true member=20 inner=20 wrong parent=0 sum of i=190 expected=190
+-- a thread pool: jobs carry the span of the code that queued them
+1560
+spans=80 distinct ids=80 same trace=true job=40 inner=40 wrong parent=0 sum of i=780 expected=780
+-- an OS thread, and a context instead of a span
+1
+on a thread: same trace=true parent is the root=true remote parent=false

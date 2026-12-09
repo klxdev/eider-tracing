@@ -1,0 +1,23 @@
+-- a logger for a span: every record has the span's ids
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"priced","service":"shop","trace_id":"27e8ac81e7bc3b89fbca662387d9c66d","span_id":"dfd64551e2e186eb","trace_flags":"01","cents":1250}
+{"time":"1970-01-01T00:00:00.000Z","level":"warn","msg":"slow card network","service":"shop","trace_id":"27e8ac81e7bc3b89fbca662387d9c66d","span_id":"f53a29a2695577c0","trace_flags":"01"}
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"still the root","service":"shop","trace_id":"27e8ac81e7bc3b89fbca662387d9c66d","span_id":"dfd64551e2e186eb","trace_flags":"01"}
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"the base logger is unchanged","service":"shop"}
+true
+true
+-- in a task: the span and its logger travel together
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"from the task","service":"shop","trace_id":"27e8ac81e7bc3b89fbca662387d9c66d","span_id":"1b4c1de5e260702b","trace_flags":"01"}
+-- a context: a remote parent's ids, the sampled flag
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"joined","service":"shop","trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"b7ad6b7169203331","trace_flags":"00"}
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"no context, no ids","service":"shop"}
+0
+-- the context hook: a long-lived logger asks for the context at every record
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"before any span","service":"shop"}
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"under the root","service":"shop","trace_id":"27e8ac81e7bc3b89fbca662387d9c66d","span_id":"dfd64551e2e186eb","trace_flags":"01"}
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"under the child","service":"shop","trace_id":"27e8ac81e7bc3b89fbca662387d9c66d","span_id":"f53a29a2695577c0","trace_flags":"01","ok":true}
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"after","service":"shop"}
+-- a span that is not sampled still has ids to log
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"unsampled","service":"shop","trace_id":"d6a4ec196a4061afc210caf51b58d1fa","span_id":"7161c94bf7973371","trace_flags":"00"}
+-- finished spans as log records
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"span","service":"shop","trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"3aa90b5d1da84494","parent_id":"845c091421549e4a","name":"SELECT","kind":"client","duration_us":2,"error":"timeout"}
+{"time":"1970-01-01T00:00:00.000Z","level":"info","msg":"span","service":"shop","trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"845c091421549e4a","parent_id":"b7ad6b7169203331","name":"GET /todos/:id","kind":"server","duration_us":7}

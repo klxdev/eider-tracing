@@ -1,0 +1,138 @@
+// tracing: the context is a value, so it goes where the work goes: into spawned tasks (which
+// park on a sleep and on a channel, and resume on whichever worker is free), into a task
+// group, into the jobs of a thread pool and onto an OS thread. Every span must end up in the
+// trace of the span that was handed to its task, under the right parent.
+import std.io
+import std.task
+import std.time
+import tracing
+
+fn work(parent: tracing.Span, i: i64, gate: Chan[i64]) -> i64 uses io, clock {
+    let s = parent.child("task")
+    s.int("i", i)
+    time.sleep_ms(1 + i % 3)                    // parks; the task may resume on another worker
+    let step = s.child("after the sleep")
+    let token = gate.recv().unwrap_or(-1)       // parks again
+    step.int("token", token)
+    step.end()
+    let last = s.child("after the channel")
+    last.end()
+    parent.event("task done", tracing.attrs().int("i", i))
+    s.end()
+    i
+}
+
+fn id(b: List[u8]) -> String { String.from_bytes(b.copy()).unwrap() }
+
+fn check(c: tracing.Collector, root: tracing.Span, outer: str, inner_a: str, inner_b: str, n: i64) uses io {
+    let spans = c.spans()
+    let mut name_of: Map[String, String] = Map.new()
+    for s in spans { name_of.insert(id(s.ctx.span_id), s.name.copy()) }
+    let root_id = id(root.context().span_id)
+    let mut same_trace = true
+    let mut outers: i64 = 0
+    let mut inners: i64 = 0
+    let mut wrong_parent: i64 = 0
+    let mut sum: i64 = 0
+    for s in spans {
+        if s.ctx.trace_id != root.context().trace_id { same_trace = false }
+        let parent = id(s.parent_id)
+        if s.name == String.from(outer) {
+            outers += 1
+            if parent != root_id { wrong_parent += 1 }
+            match s.attr("i") {
+                Some(tracing.Int(v)) => { sum += v }
+                _ => {}
+            }
+        } else if s.name == String.from(inner_a) || s.name == String.from(inner_b) {
+            inners += 1
+            if name_of.get(parent).unwrap_or(String.from("?")) != String.from(outer) { wrong_parent += 1 }
+        }
+    }
+    print("spans={spans.len()} distinct ids={name_of.len()} same trace={same_trace} {outer}={outers} inner={inners} wrong parent={wrong_parent} sum of i={sum} expected={n * (n - 1) / 2}")
+}
+
+fn main() uses io, clock, threads {
+    let c = tracing.collector()
+    let tr = tracing.tracer(c.exporter()).with_ids(tracing.seeded(3)).with_limits(128, 1000)
+
+    print("-- 200 spawned tasks, each parking twice")
+    let root = tr.root("fan out")
+    let gate: Chan[i64] = Chan.new()
+    let mut tasks: List[Task[i64]] = List.new()
+    for i in 0..200 {
+        let k = i as i64
+        let (r, g) = (root, gate)
+        tasks.push(spawn(|| -> i64 work(r, k, g)))
+    }
+    for i in 0..200 { gate.send(i as i64) }
+    let mut done: i64 = 0
+    for t in tasks { done += t.join() }
+    print(done)
+    check(c, root, "task", "after the sleep", "after the channel", 200)
+    print(root.is_recording())
+    root.end()
+    let fin = c.spans()[c.len() - 1]
+    print("{fin.name}: events={fin.events.len()} dropped={fin.dropped_events}")
+
+    print("-- a task group: children get the span from the closure that starts them")
+    c.clear()
+    let groot = tr.root("group")
+    let mut g: task.Group[i64] = task.group(task.root())
+    for i in 0..20 {
+        let k = i as i64
+        let r = groot
+        g.spawn(|t: task.Token| -> Result[i64, String] {
+            let s = r.child("member")
+            s.int("i", k)
+            time.sleep_ms(1)
+            let inner = s.child("member step")
+            inner.end()
+            s.end()
+            Ok(k)
+        })
+    }
+    print(g.wait().unwrap().len())
+    check(c, groot, "member", "member step", "member step", 20)
+    groot.end()
+
+    print("-- a thread pool: jobs carry the span of the code that queued them")
+    c.clear()
+    let proot = tr.root("pool")
+    let pool = task.pool(3, 64)
+    let mut futures: List[task.Future[i64]] = List.new()
+    for i in 0..40 {
+        let k = i as i64
+        let r = proot
+        futures.push(pool.run(|| -> i64 {
+            let s = r.child("job")
+            s.int("i", k)
+            time.sleep_ms(1)
+            let v = s.scope("job step", |inner: tracing.Span| -> i64 { k * 2 })
+            s.end()
+            v
+        }, time.after_ms(10000)).unwrap())
+    }
+    let mut total: i64 = 0
+    for f in futures { total += f.get(time.after_ms(10000)).unwrap_or(0) }
+    pool.shutdown()
+    print(total)
+    check(c, proot, "job", "job step", "job step", 40)
+    proot.end()
+
+    print("-- an OS thread, and a context instead of a span")
+    c.clear()
+    let troot = tr.root("thread")
+    let ctx = troot.context()
+    let t2 = tr
+    let th = task.spawn_thread(|| -> i64 {
+        let s = t2.start("on a thread", ctx)
+        time.sleep_ms(1)
+        s.end()
+        1
+    })
+    print(th.join())
+    let got = c.spans()[0]
+    print("{got.name}: same trace={got.ctx.trace_id == ctx.trace_id} parent is the root={got.parent_id == ctx.span_id} remote parent={got.parent_remote}")
+    troot.end()
+}

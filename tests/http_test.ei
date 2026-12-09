@@ -1,0 +1,239 @@
+// tracing/httpmw end to end, in one process: a front service and a backend, both eider-http
+// servers on the loopback. A request arrives with a traceparent; the front's server span
+// continues that trace, its handler calls the backend under a client span, and the backend's
+// server span has that client span as its remote parent. Then the layer alone, without
+// sockets: no or an invalid traceparent, sampling, routes, failures, the request context.
+import core.sys
+import std.bytes
+import std.io
+import std.net
+import std.task
+import std.time
+import logging
+import http
+import http.client
+import http.middleware
+import http.router
+import http.server
+import tracing
+import tracing.httpmw
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+fn id(b: List[u8]) -> String { String.from_bytes(b.copy()).unwrap() }
+
+fn show(s: tracing.SpanData) uses io {
+    let parent = if s.parent_id.len() > 0 { id(s.parent_id) } else { String.from("-") }
+    print("[{s.scope}] {s.name} kind={tracing.kind_name(s.kind)} trace={s.ctx.trace_id_text()} span={s.ctx.span_id_text()} parent={parent} remote={s.parent_remote} state=[{id(s.ctx.tracestate)}] status={s.status}")
+    for a in s.attrs {
+        if a.key == String.from("server.port") || a.key == String.from("client.address") {
+            print("  {a.key} = (set)")
+        } else {
+            print("  {a.key} = {a.value}")
+        }
+    }
+    for e in s.events { print("  event {e.name}") }
+}
+
+fn code(s: tracing.SpanData) -> String {
+    match s.attr("http.response.status_code") {
+        Some(tracing.Int(n)) => "status_code={n}"
+        _ => String.from("status_code=-")
+    }
+}
+
+type Rig = { srv: server.Server, tok: task.Token, th: Task[server.Stats] }
+
+fn start(h: http.Handler) -> Rig uses io, net, clock, threads {
+    let mut cfg = server.config()
+    cfg.log = None
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let tok = task.root()
+    let t = tok
+    let th = spawn(|| -> server.Stats { srv.serve(h, t).unwrap() })
+    Rig(srv, tok, th)
+}
+
+fn stop(r: Rig) -> i64 uses io {
+    r.tok.cancel()
+    r.th.join().requests
+}
+
+fn backend(tr: tracing.Tracer) -> http.Handler uses io, clock {
+    let mut r = router.new()
+    r.get("/stock/:sku", |q: http.Request| -> http.Response {
+        // a handler behind `wrap`: the context comes from the request
+        let s = tr.start("read shelf", httpmw.context(q))
+        s.end()
+        let mut body = lit("traceparent=")
+        bytes.append(inout body, q.header("traceparent").unwrap_or(lit("none")))
+        bytes.append(inout body, lit(" tracestate="))
+        bytes.append(inout body, q.header("tracestate").unwrap_or(lit("none")))
+        http.respond(200, "text/plain", body)
+    })
+    r.get("/broken", |q: http.Request| -> http.Response { http.text(503, "down") })
+    httpmw.wrap(tr, router.handler(r))
+}
+
+fn front(tr: tracing.Tracer, backend_port: i32) -> http.Handler uses io, clock, net {
+    httpmw.server(tr, |span: tracing.Span, q: http.Request| -> http.Response {
+        span.event("handler started", tracing.attrs())
+        let target = if q.path == lit("/fail") { lit("/broken") } else { lit("/stock/42") }
+        let out = httpmw.fetch(span, net.ipv4(127, 0, 0, 1, backend_port), http.request("GET", target), time.after_ms(5000))
+        match out {
+            Ok(resp) => http.respond(resp.status, "text/plain", resp.body)
+            Err(why) => http.text(502, "backend unreachable")
+        }
+    })
+}
+
+fn get(target: str) -> http.Request { http.request("GET", lit(target)) }
+
+fn main() uses io, clock, net, threads {
+    let c = tracing.collector()
+    let clock = tracing.steps(0, 1)
+    let tr_front = tracing.tracer(c.exporter()).with_ids(tracing.seeded(1)).with_clock(clock).with_scope("front")
+    let tr_back = tracing.tracer(c.exporter()).with_ids(tracing.seeded(2)).with_clock(clock).with_scope("back")
+    let back = start(backend(tr_back))
+    let fr = start(front(tr_front, back.srv.port()))
+    let addr = net.ipv4(127, 0, 0, 1, fr.srv.port())
+
+    print("-- an incoming traceparent continues the trace; the outgoing request carries it")
+    let mut req = get("/order?id=7")
+    req.set_header("traceparent", lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"))
+    req.set_header("tracestate", lit("rojo=00f067aa0ba902b7"))
+    let resp = client.fetch(addr, req, time.after_ms(5000)).unwrap()
+    print(resp.status)
+    io.outln(resp.body)
+    for s in c.spans() { show(s) }
+    let spans = c.spans()
+    print("one trace: {spans[0].ctx.trace_id == spans[3].ctx.trace_id && spans[1].ctx.trace_id == spans[2].ctx.trace_id && spans[0].ctx.trace_id == spans[2].ctx.trace_id}")
+    print("backend's parent is the front's client span: {spans[1].parent_id == spans[2].ctx.span_id}")
+    print("the header the backend saw names that span: {bytes.find(resp.body, spans[2].ctx.span_id, 0).is_some()}")
+
+    print("-- no traceparent: the front starts a trace, the backend joins it")
+    c.clear()
+    let r2 = client.fetch(addr, get("/order"), time.after_ms(5000)).unwrap()
+    let s2 = c.spans()
+    print(s2.len())
+    let no_state = bytes.find(r2.body, lit("tracestate=none"), 0).is_some()
+    print("front is a root: {s2[3].parent_id.len() == 0} backend joined: {s2[1].ctx.trace_id == s2[3].ctx.trace_id} no tracestate sent: {no_state}")
+
+    print("-- the caller did not sample: nothing is recorded, the flag travels on")
+    c.clear()
+    let mut r3 = get("/order")
+    r3.set_header("traceparent", lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"))
+    let resp3 = client.fetch(addr, r3, time.after_ms(5000)).unwrap()
+    print(c.len())
+    io.outln(resp3.body.slice(0, 48))
+    io.outln(resp3.body.slice(64, resp3.body.len()))
+
+    print("-- a failing backend: the client span and the backend's server span fail; the front answers 503")
+    c.clear()
+    let r4 = client.fetch(addr, get("/fail"), time.after_ms(5000)).unwrap()
+    print(r4.status)
+    for s in c.spans() { print("[{s.scope}] {s.name} {s.status} {code(s)}") }
+
+    print("-- the backend is gone: the client span fails with the reason")
+    c.clear()
+    print(stop(back) > 0)
+    let r5 = client.fetch(addr, get("/order"), time.after_ms(5000)).unwrap()
+    print(r5.status)
+    for s in c.spans() {
+        let failed = match s.status {
+            tracing.Failed(m) => m.len() > 0
+            _ => false
+        }
+        print("[{s.scope}] {s.name} failed={failed} {code(s)}")
+    }
+    print(stop(fr) > 0)
+
+    print("-- the layer alone: routes and names")
+    c.clear()
+    let tr = tracing.tracer(c.exporter()).with_ids(tracing.seeded(5)).with_clock(tracing.steps(0, 1))
+    let mut rt = router.new()
+    rt.get("/todos/:id", |q: http.Request| -> http.Response {
+        let mut body = q.get_ctx("traceparent").unwrap_or(lit("none"))
+        body.push(32)
+        bytes.append(inout body, q.get_ctx("trace_id").unwrap_or(lit("none")))
+        body.push(32)
+        bytes.append(inout body, q.get_ctx("span_id").unwrap_or(lit("none")))
+        body.push(32)
+        bytes.append(inout body, q.get_ctx("tracestate").unwrap_or(lit("none")))
+        http.respond(200, "text/plain", body)
+    })
+    rt.post("/todos", |q: http.Request| -> http.Response { http.response(201) })
+    rt.get("/boom", |q: http.Request| -> http.Response { http.error_response(500) })
+    rt.get("/trap", |q: http.Request| -> http.Response {
+        let xs: List[i32] = List.new()
+        http.text(200, if xs[q.path.len()] == 0 { "a" } else { "b" })
+    })
+    let app = httpmw.wrap(tr, middleware.recover(None, router.handler(rt)))
+    io.outln(app(get("/todos/7")).body)
+    print(app(http.request("POST", lit("/todos"))).status)
+    print(app(get("/nope")).status)
+    print(app(get("/boom")).status)
+    print(app(get("/trap")).status)
+    for s in c.spans() {
+        let route = s.attr("http.route")
+        print("{s.name} | route={route} {code(s)} {s.status}")
+    }
+
+    print("-- the layer alone: what it accepts from a caller")
+    c.clear()
+    let mut j = get("/todos/1")
+    j.set_header("Traceparent", lit("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    j.set_header("tracestate", lit("congo=t61rcWkgMzE"))
+    j.set_header("TraceState", lit("rojo=00f067aa0ba902b7"))
+    io.outln(app(j).body)
+    for bad in ["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "garbage"] {
+        let mut b = get("/todos/1")
+        b.set_header("traceparent", lit(bad))
+        b.set_header("tracestate", lit("rojo=1"))
+        io.outln(app(b).body)
+    }
+    for s in c.spans() { print("{s.name} trace={s.ctx.trace_id_text()} parent={id(s.parent_id)} remote={s.parent_remote}") }
+
+    print("-- the layer alone: samplers")
+    c.clear()
+    let off = httpmw.layer(tr.with_sampler(tracing.always_off()))
+    let quiet = off(router.handler(rt))
+    let qb = quiet(get("/todos/1")).body
+    io.outln(qb.slice(52, 55))
+    print(c.len())
+    let mut sampled_in = get("/todos/1")
+    sampled_in.set_header("traceparent", lit("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    let pb = httpmw.wrap(tr.with_sampler(tracing.parent_based(tracing.always_off())), router.handler(rt))
+    io.outln(pb(sampled_in).body.slice(52, 55))
+    io.outln(pb(get("/todos/1")).body.slice(52, 55))
+    print(c.len())
+
+    print("-- inject and headers")
+    let ctx = tracing.extract(Some(lit("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")), Some(lit("rojo=1")))
+    let mut old = get("/x")
+    old.set_header("traceparent", lit("stale"))
+    old.set_header("Tracestate", lit("stale=1"))
+    old.set_header("Accept", lit("*/*"))
+    let inj = httpmw.inject(ctx, old)
+    for h in inj.headers {
+        let mut l = h.name.copy()
+        bytes.append(inout l, lit(": "))
+        bytes.append(inout l, h.value)
+        io.outln(l)
+    }
+    print(httpmw.inject(tracing.none(), old).headers.len())
+    print(httpmw.headers(tracing.none()).len())
+    print(httpmw.headers(ctx.with_state(ctx.state().remove("rojo"))).len())
+    print(httpmw.context(get("/x")).is_valid())
+
+    print("-- eider-http's access log fields carry the trace id")
+    let logged = httpmw.wrap(tr.with_ids(tracing.seeded(5)), |q: http.Request| -> http.Response {
+        let f = middleware.access_fields(q, http.response(200), 1000)
+        let mut out: List[u8] = List.new()
+        for x in f.list {
+            if x.key == String.from("trace_id") { out = x.json.copy() }
+        }
+        http.respond(200, "text/plain", out)
+    })
+    io.outln(logged(get("/x")).body)
+}
