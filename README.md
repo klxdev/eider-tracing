@@ -10,8 +10,13 @@ events and a status. The library has:
   and written back.
 - `tracing.jsonl`: finished spans as JSON lines on stdout, for development.
 - `tracing.otlp`: finished spans to an OpenTelemetry collector, OTLP over HTTP with JSON.
+- `tracing.otlppb`: the same with the binary Protobuf encoding, through
+  [eider-proto](https://github.com/klxdev/eider-proto).
+- `tracing.otlptls`: either encoding to an `https://` (or `http://`) URL, over eider-http's TLS client.
 - `tracing.httpmw`: server and client middleware for [eider-http](https://github.com/klxdev/eider-http).
+- `tracing.poolmw`: client spans for eider-http's pooled client (`http/pool`).
 - `tracing.rpcmw`: the same for JSON-RPC on [eider-rpc](https://github.com/klxdev/eider-rpc).
+- `tracing.grpcmw`: server and client spans for eider-rpc's gRPC.
 - `tracing.logs`: trace and span ids on [eider-logging](https://github.com/klxdev/eider-logging) records.
 
 Every example on this page is a complete program; `scripts/test.sh` runs each one and compares
@@ -284,15 +289,31 @@ GET /todos/:id (server) trace=0af7651916cd43dd8448eb211c80319c parent=b7ad6b7169
   req, dl)` send a request with eider-http's `client` under a span of kind client (attributes
   `http.request.method`, `url.path`, `server.address`, `server.port`,
   `http.response.status_code`; a 4xx, a 5xx or no response fails it). `httpmw.inject(ctx, req)`
-  only sets the headers, and `httpmw.headers(ctx)` gives them for eider-http's pooled client
-  (`pool.call(...).with_header(...)`).
+  only sets the headers, and `httpmw.headers(ctx)` gives them as a list.
+- **Pooled client.** `poolmw.send(parent, client, call)`, `poolmw.get(parent, client, url)` and
+  `poolmw.post(parent, client, url, content_type, body)` are `http/pool`'s `send`, `get` and
+  `post` under a client span, with the same attributes plus `url.scheme` (a relative URL takes
+  scheme, address and port from the client's base URL and its path from the response).
+  `poolmw.begin` and `poolmw.finish` are the two halves and `poolmw.inject(ctx, call)` only
+  sets the headers. There is one span per call, whatever the pool does inside it: the pool
+  follows redirects, and sends an idempotent call once more when the pooled connection it took
+  was dead, without reporting either as it happens. So the hops are neither child spans nor
+  timed events; when redirects were followed the span has the attribute `http.redirects` (the
+  count; a name of this library, not a convention) and one event `redirected` with the
+  `url.scheme`, `server.address`, `server.port` and `url.path` the answer came from, both
+  taken from what the pool leaves on the final response. The retry is not visible. Every hop
+  carries the same `traceparent`, also a redirect to another origin (the pool drops only
+  credentials there). A program that imports `tracing.poolmw` links the toolchain's crypto
+  backend, because `http/pool` imports `http/secure`, and needs the `threads` grant.
 - Put `middleware.recover` of eider-http inside the tracing layer. A handler that traps never
   returns to the layer, so without `recover` its span is not exported.
 - The span ends when the handler returns. A response that streams afterwards (SSE, WebSocket)
   is not inside it.
 
 `tests/http_test.ei` runs two servers and a client over the loopback: an incoming `traceparent`
-continues the trace through the first service into the second.
+continues the trace through the first service into the second. `tests/pool_test.ei` sends
+calls through a pool to two servers that record every `traceparent` they see (redirect chains,
+another origin, a base URL, failures, stale headers, an unsampled caller).
 
 ## JSON-RPC
 
@@ -336,8 +357,122 @@ math.add (server) trace=0af7651916cd43dd8448eb211c80319c
 ```
 
 eider-rpc's unary Connect handler (`connect.handler`) is an `http.Handler`, so `httpmw.wrap`
-traces it as HTTP requests. Its gRPC server is an HTTP/2 stream handler (`h2.StreamHandler`),
-which this library has no layer for: gRPC calls are not traced.
+traces it as HTTP requests. Its gRPC server is an HTTP/2 stream handler (`h2.StreamHandler`):
+the next section.
+
+## gRPC
+
+```eider
+import std.fd
+import std.io
+import std.net
+import std.serialization
+import http.h2
+import http.transport
+import proto
+import rpc.def
+import rpc.grpc
+import tracing
+import tracing.grpcmw
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "shop.Item")]
+type Item = { @[proto(tag = 1)] name: String, @[proto(tag = 2)] n: i64 }
+
+fn main() uses net, io, clock, threads {
+    let c = tracing.collector()
+    let tr = tracing.tracer(c.exporter()).with_ids(tracing.seeded(3))
+    let ic = def.codec[Item](proto.schema[Item](), "shop.Item")
+    let stock = def.service("shop.Stock").unary("Get", ic, ic, |cx: def.Ctx, q: Item| -> Result[Item, def.Status] {
+        if q.name != String.from("bolt") { return Err(def.status(def.NOT_FOUND, "no such item")) }
+        let s = tr.start("read shelf", grpcmw.extract(cx.metadata))    // the caller's trace
+        s.end()
+        Ok(Item(q.name.copy(), 7))
+    })
+    // server and client on a socket pair; a real server listens (eider-rpc's docs/grpc.md)
+    let p = net.pair(net.STREAM).unwrap()
+    let z1 = fd.set_nonblocking(p.r, true)
+    let z2 = fd.set_nonblocking(p.w, true)
+    let wire = h2.wire_of_transport(transport.plain(p.w))
+    let srv = spawn(|| -> bool { h2.serve(wire, h2.options(), grpcmw.handler(tr, List[stock])).is_ok() })
+    let conn = h2.connect(h2.wire_of_transport(transport.plain(p.r)), h2.options()).unwrap()
+    let ch = grpc.channel(conn, "stock.internal:50051")
+
+    let job = tr.root("restock")
+    let got = grpcmw.unary(job, ch, "/shop.Stock/Get", ic, ic, Item(String.from("bolt"), 0), grpc.call_opts()).unwrap()
+    print("{got.name}: {got.n}")
+    let miss = grpcmw.unary(job, ch, "/shop.Stock/Get", ic, ic, Item(String.from("nut"), 0), grpc.call_opts())
+    print(miss.is_err())
+    job.end()
+    for s in c.spans() {
+        let code = s.attr("rpc.grpc.status_code").unwrap_or(tracing.Int(-1))
+        print("{s.name} ({tracing.kind_name(s.kind)}) code={code} status={s.status} same trace={s.ctx.trace_id == job.context().trace_id}")
+    }
+    conn.close()
+    let done = srv.join()
+}
+```
+
+```output
+bolt: 7
+true
+read shelf (internal) code=Int(-1) status=Unset same trace=true
+shop.Stock/Get (server) code=Int(0) status=Unset same trace=true
+shop.Stock/Get (client) code=Int(0) status=Unset same trace=true
+shop.Stock/Get (server) code=Int(5) status=Unset same trace=true
+shop.Stock/Get (client) code=Int(5) status=Failed("NOT_FOUND: no such item") same trace=true
+restock (internal) code=Int(-1) status=Unset same trace=true
+```
+
+- **Server.** `grpcmw.handler(tr, services)` is `grpc.handler(services)` traced (also
+  `handler_with` for a receive limit), and `grpcmw.middleware(tr, services)` is
+  `grpc.middleware(services)` traced, for gRPC and HTTP on one port. Each call is one span of
+  kind server, for unary and streaming methods alike (a streaming call is one span from the
+  start of the method to its return). It continues the trace of the `traceparent` and
+  `tracestate` request metadata, or starts one.
+- **Client.** `grpcmw.unary`, `server_stream`, `client_stream` and `bidi` take a parent span
+  and then what `rpc/grpc`'s functions take. Each makes a span of kind client and puts its
+  `traceparent` (and the trace's `tracestate`) into the request metadata. The streaming ones
+  return a `grpcmw.Call` with `grpc.Call`'s methods (`send`, `close_send`, `recv`,
+  `close_and_recv`, `header_metadata`, `trailer_metadata`, `cancel`, `done`); its span ends
+  when the call ends: the last `recv` or `close_and_recv` (OK), an `Err` from any of them (that
+  status), `cancel` (CANCELLED), or `done` on a call that had not ended (CANCELLED). Always
+  call `done`. `grpcmw.inject(ctx, opts)`, `grpcmw.metadata(ctx)` and `grpcmw.extract(metadata)`
+  are the pieces.
+- **Names and attributes** are OpenTelemetry's for RPC, as of semantic conventions 1.26.0
+  ("Semantic Conventions for RPC Spans" and "Semantic Conventions for gRPC"): the span is
+  named `package.Service/Method`, and has `rpc.system` = `grpc`, `rpc.service`, `rpc.method`,
+  `rpc.grpc.status_code` (the number; 0 is OK) and, on the client, `server.address` and
+  `server.port` from the channel's authority. Later versions of the conventions change the
+  names of RPC attributes; that is not followed here.
+- **Which statuses fail a span** is that convention's table, and it differs by side. On the
+  client every status but OK fails the span. On the server only UNKNOWN (2),
+  DEADLINE_EXCEEDED (4), UNIMPLEMENTED (12), INTERNAL (13), UNAVAILABLE (14) and DATA_LOSS (15)
+  do; CANCELLED, INVALID_ARGUMENT, NOT_FOUND, ALREADY_EXISTS, PERMISSION_DENIED,
+  RESOURCE_EXHAUSTED, FAILED_PRECONDITION, ABORTED, OUT_OF_RANGE and UNAUTHENTICATED are the
+  caller's doing and leave the server span unset (above: NOT_FOUND). `grpcmw.fails_server(code)`
+  and `grpcmw.fails_client(code)` are the table.
+- **What eider-rpc has no hook for.** It has no interceptors, so the server layer wraps each
+  method of the services (`def.Method.run`) and sees what the method returns, not what goes on
+  the wire.
+  - The method is not handed the span: a `def.Ctx` has no slot for a value and cannot be
+    rebuilt with other metadata outside `rpc/def`. `grpcmw.extract(c.metadata)` gives the
+    caller's context, so a span the method starts is in the same trace but beside the server
+    span (its parent is the caller's client span), not under it.
+  - A method that traps is caught by the layer (INTERNAL, with an event `trap`), a method
+    that returns after its deadline is DEADLINE_EXCEEDED, and a call to an unknown service or
+    method gets an UNIMPLEMENTED span from `handler` and `middleware`: each repeats a decision
+    `rpc/grpc` makes on its own. A call `rpc/grpc` refuses for its `grpc-encoding` or
+    `grpc-timeout`, and a failure to send the response, are not seen. Messages are not
+    counted and are not events.
+  - On the client the retries of `Channel.with_retry` happen inside `grpc.unary`: the span is
+    the whole call, and the attempts are not counted.
+  - `grpcmw.service(tr, svc)` is for gRPC only: `rpc/connect` runs the same `Method.run` for
+    its streams and would get spans that say `grpc`.
+
+`tests/grpc_test.ei` runs a server and a client on a socket pair: propagation, all 17 statuses
+on both sides against the table, a trap, a deadline, an unknown method and service, the three
+streaming kinds, a cancelled call and one released early, a dead connection, an unsampled
+caller, and the `middleware` form.
 
 ## Logs
 
@@ -412,6 +547,100 @@ new spans and counts them (`buf.dropped()`).
 The body follows the OTLP JSON encoding: lowerCamelCase names, ids as hex, 64-bit integers as
 decimal strings, enums as numbers. `tests/export_test.ei` reads it back field by field and
 sends it to an eider-http server on the loopback.
+
+### OTLP as Protobuf
+
+`tracing.otlppb` sends the same request with the binary Protobuf encoding
+(`Content-Type: application/x-protobuf`). It takes the same endpoint: `otlppb.send(ep, spans)`,
+`otlppb.flush(buf, ep)` and `otlppb.run(buf, ep, every, stop)`, with the same rules for
+failures; the collector's answers (`ExportTraceServiceResponse`, and `google.rpc.Status` with
+another status than 200) are read as Protobuf, or as JSON when the response says so.
+
+```eider
+import std.encoding
+import std.io
+import proto
+import tracing
+import tracing.otlppb
+
+fn main() uses io, clock {
+    let buf = tracing.buffer(2048)
+    let tr = tracing.tracer(buf.exporter()).with_ids(tracing.seeded(6)).with_clock(tracing.steps(1793536496000000000, 1000000)).with_scope("shop")
+    let s = tr.root("checkout")
+    s.int("items", 3)
+    s.end()
+    // the body `otlppb.flush` and `otlppb.run` would POST to /v1/traces as application/x-protobuf
+    let body = otlppb.payload(tracing.attrs().text("service.name", String.from("checkout")), buf.take())
+    print(encoding.hex(body))
+    // read back with eider-proto
+    let back = proto.unmarshal[otlppb.ExportTraceServiceRequest](otlppb.registry(), body).unwrap()
+    let span = back.resource_spans[0].scope_spans[0].spans[0].copy()
+    print("{span.name}: kind {span.kind}, a trace id of {span.trace_id.data.len()} bytes, started at {span.start_time_unix_nano}")
+}
+```
+
+```output
+0a790a1c0a1a0a0c736572766963652e6e616d65120a0a08636865636b6f757412590a060a0473686f70124f0a103b5b26b4abedc4ab555b48ec0db76c4a12084237a47555758e0f2a08636865636b6f75743001390060c7c7f0ebe3184140a2d6c7f0ebe3184a0b0a056974656d73120218037a00850101010000
+checkout: kind 1, a trace id of 16 bytes, started at 1793536496000000000
+```
+
+The messages are records in `otlppb.ei` that derive their schema (eider-proto's
+`@[derive(Schema)]`), written from opentelemetry-proto 1.x. Every message and field defined:
+
+| Message | Fields (number: name, type) |
+|---|---|
+| `opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest` | 1: `resource_spans`, repeated `ResourceSpans` |
+| `opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse` | 1: `partial_success`, `ExportTracePartialSuccess` |
+| `opentelemetry.proto.collector.trace.v1.ExportTracePartialSuccess` | 1: `rejected_spans`, int64; 2: `error_message`, string |
+| `opentelemetry.proto.trace.v1.ResourceSpans` | 1: `resource`, `Resource`; 2: `scope_spans`, repeated `ScopeSpans`; 3: `schema_url`, string |
+| `opentelemetry.proto.trace.v1.ScopeSpans` | 1: `scope`, `InstrumentationScope`; 2: `spans`, repeated `Span`; 3: `schema_url`, string |
+| `opentelemetry.proto.trace.v1.Span` | 1: `trace_id`, bytes; 2: `span_id`, bytes; 3: `trace_state`, string; 4: `parent_span_id`, bytes; 5: `name`, string; 6: `kind`, enum `SpanKind`; 7: `start_time_unix_nano`, fixed64; 8: `end_time_unix_nano`, fixed64; 9: `attributes`, repeated `KeyValue`; 10: `dropped_attributes_count`, uint32; 11: `events`, repeated `Span.Event`; 12: `dropped_events_count`, uint32; 13: `links`, repeated `Span.Link`; 14: `dropped_links_count`, uint32; 15: `status`, `Status`; 16: `flags`, fixed32 |
+| `opentelemetry.proto.trace.v1.Span.Event` | 1: `time_unix_nano`, fixed64; 2: `name`, string; 3: `attributes`, repeated `KeyValue`; 4: `dropped_attributes_count`, uint32 |
+| `opentelemetry.proto.trace.v1.Span.Link` | 1: `trace_id`, bytes; 2: `span_id`, bytes; 3: `trace_state`, string; 4: `attributes`, repeated `KeyValue`; 5: `dropped_attributes_count`, uint32; 6: `flags`, fixed32 |
+| `opentelemetry.proto.trace.v1.Status` | 2: `message`, string; 3: `code`, enum `StatusCode` (1 is reserved) |
+| `opentelemetry.proto.resource.v1.Resource` | 1: `attributes`, repeated `KeyValue`; 2: `dropped_attributes_count`, uint32 |
+| `opentelemetry.proto.common.v1.InstrumentationScope` | 1: `name`, string; 2: `version`, string; 3: `attributes`, repeated `KeyValue`; 4: `dropped_attributes_count`, uint32 |
+| `opentelemetry.proto.common.v1.KeyValue` | 1: `key`, string; 2: `value`, `AnyValue` |
+| `opentelemetry.proto.common.v1.AnyValue` | oneof `value`: 1: `string_value`, string; 2: `bool_value`, bool; 3: `int_value`, int64; 4: `double_value`, double; 5: `array_value`, `ArrayValue`; 6: `kvlist_value`, `KeyValueList`; 7: `bytes_value`, bytes |
+| `opentelemetry.proto.common.v1.ArrayValue` | 1: `values`, repeated `AnyValue` |
+| `opentelemetry.proto.common.v1.KeyValueList` | 1: `values`, repeated `KeyValue` |
+| `google.rpc.Status` | 1: `code`, int32; 2: `message`, string; 3: `details`, repeated `google.protobuf.Any` |
+| `google.protobuf.Any` | 1: `type_url`, string; 2: `value`, bytes |
+
+Enum values written: `SpanKind` 1 internal, 2 server, 3 client, 4 producer, 5 consumer;
+`StatusCode` 0 unset, 1 ok, 2 error. The members of the `AnyValue` oneof are named by eider-proto
+after the Eider variants (`StringValue`, `ArrayOf`, ...); names are not on the wire, the numbers
+are. Not defined: fields that newer opentelemetry-proto releases mark as in development
+(`Resource.entity_refs`, the string-table references of the profiles signal). A decoder skips
+them, and nothing here would write them.
+
+`tests/otlppb_test.ei` prints the schema from the registry that encodes, compares it with a
+registry built by hand, compares the bytes for two fixed spans and three answers with bytes
+worked out independently (a Python script in the test's comment that writes the wire format
+itself), decodes a larger request with eider-proto and renders it as JSON, which must equal
+what `otlp.payload` writes for the same spans, and sends to a collector on the loopback.
+
+### Over TLS
+
+`tracing.otlptls` is the exporter for an endpoint given as a URL.
+`otlptls.endpoint("https://collector.example:4318/v1/traces".bytes(), tls)` takes the trust
+from eider-http's `http/secure` (`secure.client_system()` for the operating system's CA
+bundle, `secure.client_roots_pem(pem)` for given roots, `with_identity` for a client
+certificate); `otlptls.system(url)` is the first of these in one call. The server is verified
+against the host name of the URL, which is also sent as SNI. The endpoint has the same
+`with_header`, `with_resource`, `with_service`, `with_timeout` and `with_max_batch`, and
+`with_protobuf()` for the Protobuf encoding; `ep.send(spans)`, `otlptls.flush(buf, ep)` and
+`otlptls.run(buf, ep, every, stop)` do what `otlp`'s do. An `http://` URL is sent in the clear.
+The path is the URL's (a URL without any path gets `/v1/traces`); the port is the URL's, else
+443 or 80. A connection that cannot be made or verified is a failure to retry: the spans go
+back into the buffer, and `Flushed.failure` says why. `otlp.flush_with` and `otlp.run_with`
+are the flush and the loop for any function that sends a batch.
+
+There is no example to run here: a program that imports `tracing.otlptls` links the
+toolchain's crypto backend and needs a TLS server to talk to. `tests/otlp_tls_test.ei` is one,
+against eider-http's server over TLS 1.3 on the loopback with the test certificates in
+`tests/pki` (both encodings, a host name, an untrusted root, a wrong name, a plain server
+behind an `https` URL, a buffer flushed and run).
 
 ## Where the context lives
 
@@ -494,21 +723,25 @@ are different numbers.
 - Span links, and attribute values that are arrays or bytes.
 - A span that is never ended is never exported, and there is no report of it. A handler that
   traps loses its span unless `middleware.recover` is inside the tracing layer.
-- OTLP: JSON over plain HTTP only. No TLS, no binary Protobuf, no gzip, no gRPC transport, a
-  new connection per batch, no backoff beyond "try again at the next interval", no
-  `Retry-After`. Spans still in the buffer when the process exits are lost unless the program
+- OTLP: over HTTP/1.1 only, as JSON or Protobuf, in the clear or over TLS. No gzip, no gRPC
+  transport, a new connection (and over TLS a new handshake) per batch, no backoff beyond "try
+  again at the next interval", no `Retry-After`. Links and array, map and bytes values are in
+  the Protobuf schema but never filled. Spans still in the buffer when the process exits are lost unless the program
   cancels `otlp.run`'s token and joins it, or calls `otlp.flush`.
 - Sampling: no rate limiting, no rules by attribute or name, no remote configuration; the
   `tracestate` of the OpenTelemetry probability sampling proposal (`ot=th:...`) is not written.
 - W3C: level 1 only. The level 2 `random-trace-id` flag is not set and the `traceresponse`
   header is not written. Baggage is not implemented.
-- HTTP: eider-http's pooled client (`http/pool`) has no wrapper that makes a client span;
-  `httpmw.headers(ctx)` gives the headers to add. Streaming responses are outside the server
-  span. No span per HTTP/2 stream event.
+- HTTP: a call through eider-http's pooled client is one span; the redirects it follows are a
+  count and one event, without their statuses or times, and its retry on a dead connection is
+  not visible (`http/pool` has no hook per exchange). Streaming responses are outside the
+  server span. No span per HTTP/2 stream event.
 - RPC: JSON-RPC methods are not handed the span, so a method cannot start children of the
   server span (eider-rpc's `jsonrpc.Method` is `fn(Params)`; a hook there would be needed). The
-  typed client `rpc/remote` has no traced form. gRPC (eider-rpc's HTTP/2 stream handlers and
-  its gRPC client) is not traced at all; Connect only as plain HTTP requests.
+  typed client `rpc/remote` has no traced form. gRPC methods are not handed the span either,
+  messages are not events, and calls `rpc/grpc` refuses before a method runs (other than an
+  unknown method) have no span ("gRPC" above). Connect only as plain HTTP requests; the typed
+  clients `rpc/gen` generates have no traced form.
 - Moving eider-http's per-route telemetry (`http/metrics` by route) here is not done: metrics
   are outside this issue's scope. `http/trace` is superseded but still in eider-http (above).
 - Metrics and the performance profiler are not part of this library.
@@ -521,15 +754,20 @@ In your package's `eider.toml`:
 ```toml
 [deps.tracing]
 git = "https://github.com/klxdev/eider-tracing.git"
-version = "0.10.0"
+version = "0.10.1"
 uses = ["clock", "io", "net"]
 ```
 
-or `eider-pkg add tracing --git https://github.com/klxdev/eider-tracing.git --version 0.10.0`,
+or `eider-pkg add tracing --git https://github.com/klxdev/eider-tracing.git --version 0.10.1`,
 which writes the grant. The package uses `io` (random ids, the stdout exporter), `clock` and
-`net` (the HTTP client calls of `httpmw`, `rpcmw` and `otlp`). Its dependencies are eider-http,
-eider-json, eider-logging and eider-rpc; a program that imports only `tracing`, `tracing.w3c`,
-`tracing.jsonl` or `tracing.logs` loads none of eider-http or eider-rpc.
+`net` (the HTTP client calls of `httpmw`, `rpcmw` and the exporters). A program that imports
+`tracing.grpcmw` or `tracing.poolmw` also grants it `threads` (eider-rpc's gRPC and
+eider-http's pool use tasks), and one that calls `otlptls.system` grants `fs` (it reads the
+CA bundle). Its dependencies are eider-http, eider-json, eider-logging, eider-rpc and
+eider-proto; a program that imports only `tracing`, `tracing.w3c`, `tracing.jsonl` or
+`tracing.logs` loads none of eider-http, eider-rpc or eider-proto. `tracing.poolmw` and
+`tracing.otlptls` load eider-http's TLS modules (eider-tls), so a program that imports one of
+them links the toolchain's crypto backend; the other modules do not.
 
 ## Development
 
@@ -542,4 +780,9 @@ sh scripts/version.sh check
 The scripts use the toolchain `eider` picks, or `$EIDER_TOOLCHAIN` (an installed toolchain or
 an eider-lang checkout). Dependencies come from sibling checkouts (`../eider-http`, ...) when
 they exist, or from `EIDER_PKG_OVERRIDE` / `EIDER_<NAME>`, else from their repositories
-(`scripts/env.sh`). Tested with Eider 0.10.2.
+(`scripts/env.sh`). Tested with Eider 0.10.3.
+
+`tests/pool_test.ei` and `tests/otlp_tls_test.ei` link the toolchain's crypto backend.
+`scripts/test.sh` prints `skip` for them when the compiler says the toolchain has none, and
+with `NOCRYPTO=1` does not compile them at all (an eider-lang checkout would otherwise build a
+backend into its own `target/crypto` on first use). A skipped test has not passed.
