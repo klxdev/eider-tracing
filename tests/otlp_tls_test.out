@@ -1,0 +1,53 @@
+-- endpoints from URLs
+https=true host=collector.example port=4318 path=/v1/traces protobuf=false timeout_ms=10000 max_batch=512
+https=true host=collector.example port=443 path=/v1/traces protobuf=false timeout_ms=10000 max_batch=512
+https=true host=collector.example port=443 path=/ protobuf=false timeout_ms=10000 max_batch=512
+https=false host=127.0.0.1 port=4318 path=/otlp/v1/traces?tenant=a protobuf=false timeout_ms=10000 max_batch=512
+https=true host=::1 port=4318 path=/v1/traces protobuf=true timeout_ms=3000 max_batch=64
+not an endpoint: otlptls: the endpoint must be an http:// or https:// URL
+not an endpoint: secure: the URL must start with http://, https://, ws:// or wss://
+not an endpoint: secure: user info in a URL is not supported
+-- JSON over https, the server verified against the root
+accepted, rejected=0 message=[]
+POST
+/v1/traces
+application/json
+secret
+arrived over TLS: true
+the body is otlp.payload: true
+request: true false
+-- protobuf over https, to the path of the URL
+accepted, rejected=0 message=[]
+/custom/traces
+application/x-protobuf
+the body is otlppb.payload: true
+request: true
+back to JSON: true
+-- by name: localhost is resolved, sent as SNI and checked against the certificate
+accepted, rejected=0 message=[]
+Host names it: true
+-- the collector's answers over https
+accepted, rejected=1 message=[one too old]
+failed: status=503 retry=true [HTTP status 503: restarting]
+failed: status=400 retry=false [HTTP status 400: bad request]
+3
+-- refused before any request: an untrusted root, a name the certificate lacks, no TLS on the other side
+failed: status=0 retry=true reason given=true
+failed: status=0 retry=true reason given=true
+requests the collector saw: 0
+failed: status=0 retry=true reason given=true
+requests the plain server saw: 0
+-- an http:// URL: sent in the clear
+accepted, rejected=0 message=[]
+arrived over TLS: false the body is otlppb.payload: true
+-- a buffer over https: batches, the spans kept while the collector cannot be verified
+sent=0 lost=0 retry=true queued=5
+sent=5 lost=0 failed=false requests=3 queued=0
+sent=2 lost=0 retry=true queued=1
+sent=1 lost=0 failed=false queued=0
+-- run: flushes until its token is cancelled, then once more
+true
+2
+0
+true
+true

@@ -1,0 +1,166 @@
+//! tracing/poolmw: client spans for eider-http's pooled client (`http/pool`), the way
+//! `tracing/httpmw`'s `request` and `fetch` make them for the plain client.
+//!
+//!     let c = pool.new().with_base("http://127.0.0.1:8080/api/".bytes())
+//!     let r = poolmw.get(span, c, "users/7".bytes())                  // a client span below `span`
+//!     let r2 = poolmw.send(span, c, pool.call("POST", "/login".bytes()).with_body("application/json", body))
+//!
+//! One span per logical request. `pool.Client.send` follows redirects and, once, sends an
+//! idempotent call again when the pooled connection it took was dead; it does both inside one
+//! call and reports neither as it happens (there is no per-exchange hook in http/pool), so the
+//! hops cannot be child spans or timed events. What the pool does report on the final response
+//! is recorded when the span ends:
+//!
+//! - the span is named after the method the caller asked for and has kind `client`;
+//! - before the call: `http.request.method`, `url.scheme`, `server.address`, `server.port` and
+//!   `url.path` of the URL the caller gave (path without the query, as httpmw does). A relative
+//!   URL takes scheme, address and port from the client's base URL, and its `url.path` is set
+//!   from the response (the pool resolves it; this module does not repeat RFC 3986);
+//! - after it: `http.response.status_code`; a status of 400 or more, or an Err, fails the span
+//!   exactly as httpmw does;
+//! - when redirects were followed: the attribute `http.redirects` (how many; this name is this
+//!   library's, not an OpenTelemetry convention) and ONE event `redirected` with the
+//!   `url.scheme`, `server.address`, `server.port` and `url.path` the final response came from.
+//!   The intermediate hops, their statuses and their times are not known. The retry on a dead
+//!   pooled connection is not visible at all (`Client.stats()` counts for every task at once).
+//!
+//! The same `traceparent` (the client span's) and `tracestate` go out on every hop: the pool
+//! repeats the call's headers on a redirect and drops only `Authorization`,
+//! `Proxy-Authorization`, `Cookie` and `Host` when the origin changes, so a redirect to another
+//! origin carries the trace context there too. A `traceparent` or `tracestate` already on the
+//! call, or set as a default header of the client, is replaced for the call.
+//!
+//! A program that imports this module imports http/pool and with it http/secure: it links the
+//! crypto backend even when every URL is `http://`, and needs the `threads` grant.
+
+import core.sys
+import std.bytes
+import http
+import http.pool
+import http.secure
+import tracing
+import tracing.httpmw
+
+fn text(b: List[u8]) -> String { String.from_bytes(b.copy()).unwrap_or(String.from("")) }
+
+fn absolute(url: List[u8]) -> bool {
+    bytes.starts_with(url, sys.lit("http://")) || bytes.starts_with(url, sys.lit("https://"))
+}
+
+fn scheme(u: secure.Url) -> String {
+    if u.secure { String.from("https") } else { String.from("http") }
+}
+
+fn path(u: secure.Url) -> String { text(http.split_target(u.target.copy()).0) }
+
+/// `call` with the `traceparent` and `tracestate` of `ctx` in place of any it had. Unchanged
+/// (a copy) when `ctx` is not valid.
+pub fn inject(ctx: tracing.Context, call: pool.Call) -> pool.Call {
+    if !ctx.is_valid() { return pool.Call(call.method.copy(), call.url.copy(), call.headers.copy(), call.body.copy(), call.timeout, call.max_redirects) }
+    let mut hs = http.without(http.without(call.headers.copy(), sys.lit("traceparent")), sys.lit("tracestate"))
+    for h in httpmw.headers(ctx) { hs.push(h) }
+    pool.Call(call.method.copy(), call.url.copy(), hs, call.body.copy(), call.timeout, call.max_redirects)
+}
+
+/// Starts the client span of `call` on `c`, a child of `parent` (see the module comment for
+/// its attributes). End it with `finish`. `send` does both; use the pair to add attributes
+/// of your own in between.
+pub fn begin(parent: tracing.Span, c: pool.Client, call: pool.Call) -> tracing.Span uses io, clock {
+    let span = parent.tr.begin(text(call.method), tracing.Client, parent.context())
+    if !span.is_recording() { return span }
+    span.text("http.request.method", text(call.method))
+    if absolute(call.url) {
+        match secure.parse_url(call.url.copy()) {
+            Ok(u) => {
+                span.text("url.scheme", scheme(u))
+                span.text("server.address", text(u.host))
+                span.int("server.port", u.port as i64)
+                span.text("url.path", path(u))
+            }
+            Err(e) => {}
+        }
+        return span
+    }
+    match c.opt.base {
+        Some(b) => {
+            match secure.parse_url(b.copy()) {
+                Ok(u) => {
+                    span.text("url.scheme", scheme(u))
+                    span.text("server.address", text(u.host))
+                    span.int("server.port", u.port as i64)
+                }
+                Err(e) => {}
+            }
+        }
+        None => {}
+    }
+    span
+}
+
+/// Records what `pool.Client.send` returned on `span` and ends it; gives the result back.
+pub fn finish(span: tracing.Span, got: Result[http.Response, String]) -> Result[http.Response, String] uses clock {
+    match got {
+        Ok(resp) => {
+            if span.is_recording() {
+                span.int("http.response.status_code", resp.status as i64)
+                let hops = match resp.get_ctx("redirects") {
+                    Some(n) => bytes.parse_u64(n).unwrap_or(0) as i64
+                    None => 0
+                }
+                let last = match resp.get_ctx("url") {
+                    Some(u) => match secure.parse_url(u) {
+                        Ok(x) => Some(x)
+                        Err(e) => None
+                    }
+                    None => None
+                }
+                if hops > 0 {
+                    span.int("http.redirects", hops)
+                    match last {
+                        Some(u) => {
+                            span.event("redirected", tracing.attrs().text("url.scheme", scheme(u)).text("server.address", text(u.host)).int("server.port", u.port as i64).text("url.path", path(u)))
+                        }
+                        None => { span.event("redirected", tracing.attrs()) }
+                    }
+                } else {
+                    match last {
+                        Some(u) => {
+                            span.text("url.path", path(u))
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if resp.status >= 400 {
+                let mut m = String.from("HTTP status ")
+                m.append(String.from_int(resp.status as i64))
+                span.fail(m)
+            }
+            span.end()
+            Ok(resp)
+        }
+        Err(why) => {
+            span.fail(why.copy())
+            span.end()
+            Err(why)
+        }
+    }
+}
+
+/// Sends `call` through `c` under a client span that is a child of `parent`, with the span's
+/// `traceparent` (and the trace's `tracestate`) on the request and on every redirect of it.
+pub fn send(parent: tracing.Span, c: pool.Client, call: pool.Call) -> Result[http.Response, String] uses net, io, clock, threads {
+    let span = begin(parent, c, call)
+    let got = c.send(inject(span.context(), call))
+    finish(span, got)
+}
+
+/// GET `url` through `c` under a client span.
+pub fn get(parent: tracing.Span, c: pool.Client, url: List[u8]) -> Result[http.Response, String] uses net, io, clock, threads {
+    send(parent, c, pool.call("GET", url))
+}
+
+/// POST `body` to `url` through `c` under a client span.
+pub fn post(parent: tracing.Span, c: pool.Client, url: List[u8], content_type: str, body: List[u8]) -> Result[http.Response, String] uses net, io, clock, threads {
+    send(parent, c, pool.call("POST", url).with_body(content_type, body))
+}

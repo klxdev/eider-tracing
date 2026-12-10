@@ -1,0 +1,253 @@
+// tracing/poolmw against eider-http servers on the loopback (plain http; ephemeral ports, so
+// ports print as "(set)"): one client span per call through an http/pool client, the trace
+// context on every hop of a redirect chain (the servers record each traceparent they saw),
+// what the span says about redirects, a base URL, failures and Errs, stale trace headers,
+// an unsampled caller, and the begin/finish pair.
+//
+// http/pool imports http/secure, so this program links the crypto backend although it never
+// uses TLS: scripts/test.sh skips it on a toolchain without one.
+import core.sys
+import std.bytes
+import std.io
+import std.net
+import std.sync
+import std.task
+import std.time
+import http
+import http.pool
+import http.router
+import http.server
+import tracing
+import tracing.poolmw
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+fn id(b: List[u8]) -> String { String.from_bytes(b.copy()).unwrap() }
+
+fn show_attr(a: tracing.Attr, pad: str) uses io {
+    if a.key == String.from("server.port") {
+        print("{pad}{a.key} = (set)")
+    } else {
+        print("{pad}{a.key} = {a.value}")
+    }
+}
+
+fn show(s: tracing.SpanData) uses io {
+    let parent = if s.parent_id.len() > 0 { id(s.parent_id) } else { String.from("-") }
+    print("{s.name} kind={tracing.kind_name(s.kind)} span={s.ctx.span_id_text()} parent={parent} status={s.status}")
+    for a in s.attrs { show_attr(a, "  ") }
+    for e in s.events {
+        print("  event {e.name}")
+        for a in e.attrs { show_attr(a, "    ") }
+    }
+}
+
+type Rig = { srv: server.Server, tok: task.Token, th: Task[server.Stats] }
+
+fn start(h: http.Handler) -> Rig uses io, net, clock, threads {
+    let mut cfg = server.config()
+    cfg.log = None
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let tok = task.root()
+    let t = tok
+    let th = spawn(|| -> server.Stats { srv.serve(h, t).unwrap() })
+    Rig(srv, tok, th)
+}
+
+fn stop(r: Rig) -> i64 uses io {
+    r.tok.cancel()
+    r.th.join().requests
+}
+
+fn url(port: i32, path: str) -> List[u8] {
+    let mut u = lit("http://127.0.0.1:")
+    bytes.append(inout u, bytes.from_u64(port as u64))
+    bytes.append(inout u, lit(path))
+    u
+}
+
+// every request's traceparent, in the order the servers saw them
+fn note(seen: sync.Lock[List[List[u8]]], q: http.Request) {
+    let tp = q.header("traceparent").unwrap_or(lit("none"))
+    seen.modify(|inout l: List[List[u8]]| -> () { l.push(tp.copy()) })
+}
+
+fn echo(q: http.Request) -> http.Response {
+    let mut body = lit("traceparent=")
+    bytes.append(inout body, q.header("traceparent").unwrap_or(lit("none")))
+    bytes.append(inout body, lit(" tracestate="))
+    bytes.append(inout body, q.header("tracestate").unwrap_or(lit("none")))
+    http.respond(200, "text/plain", body)
+}
+
+fn moved(code: i32, to: List[u8]) -> http.Response {
+    let mut x = http.response(code)
+    x.set_header("Location", to)
+    x
+}
+
+fn app(seen: sync.Lock[List[List[u8]]], other: i32) -> http.Handler uses clock {
+    let mut r = router.new()
+    r.get("/hello", |q: http.Request| -> http.Response { note(seen, q); echo(q) })
+    r.get("/api/users/:id", |q: http.Request| -> http.Response { note(seen, q); echo(q) })
+    r.get("/chain/:n", |q: http.Request| -> http.Response {
+        note(seen, q)
+        let n = bytes.parse_u64(q.param("n").unwrap_or(lit("0"))).unwrap_or(0)
+        if n == 0 { return moved(302, lit("/hello?from=chain")) }
+        let mut to = lit("/chain/")
+        bytes.append(inout to, bytes.from_u64(n - 1))
+        moved(302, to)
+    })
+    r.get("/elsewhere", |q: http.Request| -> http.Response { note(seen, q); moved(307, url(other, "/hello")) })
+    r.post("/submit", |q: http.Request| -> http.Response { note(seen, q); moved(303, lit("/hello")) })
+    r.get("/loop", |q: http.Request| -> http.Response { note(seen, q); moved(302, lit("/loop")) })
+    r.get("/broken", |q: http.Request| -> http.Response { note(seen, q); http.text(503, "down") })
+    router.handler(r)
+}
+
+fn seen_all(seen: sync.Lock[List[List[u8]]]) -> List[List[u8]] {
+    seen.modify(|inout l: List[List[u8]]| -> List[List[u8]] {
+        let out = l.copy()
+        l = List.new()
+        out
+    })
+}
+
+// how many requests the servers saw, and whether each carried `span`'s traceparent
+fn hops(seen: sync.Lock[List[List[u8]]], s: tracing.SpanData) -> String {
+    let l = seen_all(seen)
+    let want = s.ctx.traceparent()
+    let mut same = true
+    for tp in l {
+        if !bytes.eq(tp, want) { same = false }
+    }
+    "requests seen: {l.len()}, each with the span's traceparent: {same}"
+}
+
+fn main() uses io, clock, net, threads {
+    let col = tracing.collector()
+    let tr = tracing.tracer(col.exporter()).with_ids(tracing.seeded(7)).with_clock(tracing.steps(0, 1))
+    let seen: sync.Lock[List[List[u8]]] = sync.lock(List.new())
+    let b = start(app(seen, 0))
+    let a = start(app(seen, b.srv.port()))
+    let pa = a.srv.port()
+    let c = pool.new()
+
+    print("-- a GET through the pool: a client span below the caller's, its context on the request")
+    let root = tr.start("work", tracing.extract(Some(lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")), Some(lit("rojo=00f067aa0ba902b7"))))
+    let r1 = poolmw.get(root, c, url(pa, "/hello?x=1")).unwrap()
+    print(r1.status)
+    let s1 = col.spans()[0]
+    show(s1)
+    print("child of the caller's span: {s1.parent_id == root.context().span_id}")
+    let want1 = s1.ctx.traceparent()
+    print("the server saw the span's traceparent: {bytes.find(r1.body, want1, 0).is_some()}")
+    let state = lit("tracestate=rojo=00f067aa0ba902b7")
+    print("and the trace's tracestate: {bytes.find(r1.body, state, 0).is_some()}")
+    print(hops(seen, s1))
+
+    print("-- a relative URL: scheme, address and port from the base, the path from the response")
+    col.clear()
+    let cb = c.with_base(url(pa, "/api/"))
+    print(poolmw.get(root, cb, lit("users/7")).unwrap().status)
+    show(col.spans()[0])
+    print(hops(seen, col.spans()[0]))
+
+    print("-- a chain of redirects: one span, the count and where the answer came from")
+    col.clear()
+    let before = c.stats().requests
+    print(poolmw.get(root, c, url(pa, "/chain/2")).unwrap().status)
+    print(col.len())
+    show(col.spans()[0])
+    print("exchanges the pool made: {c.stats().requests - before}")
+    print(hops(seen, col.spans()[0]))
+
+    print("-- a redirect to another origin: the trace context goes there too")
+    col.clear()
+    let r4 = poolmw.get(root, c, url(pa, "/elsewhere")).unwrap()
+    show(col.spans()[0])
+    let want4 = col.spans()[0].ctx.traceparent()
+    print("the other server saw the span's traceparent: {bytes.find(r4.body, want4, 0).is_some()}")
+    print(hops(seen, col.spans()[0]))
+
+    print("-- a POST answered 303: the span keeps the method that was asked for")
+    col.clear()
+    print(poolmw.post(root, c, url(pa, "/submit"), "text/plain", lit("x")).unwrap().status)
+    show(col.spans()[0])
+    print(hops(seen, col.spans()[0]))
+
+    print("-- redirects not followed (max_redirects 0): the 3xx is the answer")
+    col.clear()
+    print(poolmw.send(root, c, pool.call("GET", url(pa, "/chain/2")).with_max_redirects(0)).unwrap().status)
+    show(col.spans()[0])
+    print(hops(seen, col.spans()[0]))
+
+    print("-- a 503 fails the span")
+    col.clear()
+    print(poolmw.get(root, c, url(pa, "/broken")).unwrap().status)
+    show(col.spans()[0])
+    print(hops(seen, col.spans()[0]))
+
+    print("-- Errs fail the span with the pool's reason")
+    col.clear()
+    print(poolmw.send(root, c, pool.call("GET", url(pa, "/loop")).with_max_redirects(2)).is_err())
+    show(col.spans()[0])
+    print(hops(seen, col.spans()[0]))
+    col.clear()
+    print(poolmw.get(root, c, lit("ftp://127.0.0.1/x")).is_err())
+    show(col.spans()[0])
+    col.clear()
+    print(poolmw.get(root, c, lit("users/7")).is_err())
+    show(col.spans()[0])
+
+    print("-- trace headers already on the call or the client are replaced")
+    col.clear()
+    let stale = lit("00-11111111111111111111111111111111-2222222222222222-01")
+    let cs = c.with_header("traceparent", stale.copy()).with_header("tracestate", lit("old=1"))
+    let call = pool.call("GET", url(pa, "/hello")).with_header("Traceparent", stale.copy()).with_header("X-Keep", lit("yes"))
+    let r8 = poolmw.send(root, cs, call).unwrap()
+    let want8 = col.spans()[0].ctx.traceparent()
+    print("the span's traceparent arrived: {bytes.find(r8.body, want8, 0).is_some()} tracestate: {bytes.find(r8.body, state, 0).is_some()}")
+    print(hops(seen, col.spans()[0]))
+    let inj = poolmw.inject(root.context(), call)
+    for h in inj.headers { io.outln(h.name) }
+    print("the call itself is unchanged: {call.headers.len()}")
+    let same = poolmw.inject(tracing.none(), call)
+    print("an invalid context adds nothing: {same.headers.len()}")
+
+    print("-- the caller did not sample: nothing is recorded, the flag travels on")
+    col.clear()
+    let quiet = tr.start("work", tracing.extract(Some(lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00")), None))
+    let r9 = poolmw.get(quiet, c, url(pa, "/chain/0")).unwrap()
+    print(col.len())
+    io.outln(r9.body.slice(0, 48))
+    io.outln(r9.body.slice(64, r9.body.len()))
+    let l9 = seen_all(seen)
+    print("requests seen: {l9.len()}, the same traceparent on both: {bytes.eq(l9[0], l9[1])}")
+
+    print("-- no caller span: the client span starts a trace")
+    col.clear()
+    let off = tracing.tracer(col.exporter()).with_ids(tracing.seeded(9)).with_clock(tracing.steps(0, 1))
+    let lone = off.root("lone")
+    print(poolmw.get(lone, c, url(pa, "/hello")).unwrap().status)
+    let s10 = col.spans()[0]
+    print("same trace as its parent: {s10.ctx.trace_id == lone.context().trace_id}")
+    let n10 = seen_all(seen).len()
+
+    print("-- begin and finish, with an attribute of the caller's in between")
+    col.clear()
+    let call11 = pool.call("GET", url(pa, "/hello"))
+    let span11 = poolmw.begin(root, c, call11)
+    span11.text("peer.service", String.from("stock"))
+    let got11 = poolmw.finish(span11, c.send(poolmw.inject(span11.context(), call11)))
+    print(got11.unwrap().status)
+    show(col.spans()[0])
+    print(hops(seen, col.spans()[0]))
+
+    root.end()
+    quiet.end()
+    lone.end()
+    c.close()
+    print(stop(a) > 0)
+    print(stop(b) > 0)
+}

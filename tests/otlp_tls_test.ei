@@ -1,0 +1,252 @@
+// tracing/otlptls against a collector played by eider-http's server over TLS 1.3 on the
+// loopback (ephemeral ports, every wait bounded), with the test PKI in tests/pki (four files
+// copied from eider-http's tests/pki, which has them from eider-tls; valid to 2036; the server
+// certificate names localhost and 127.0.0.1): JSON and protobuf over https, the URL's path and
+// the default one, headers, a host name, the refusals (a root that is not trusted, a name the
+// certificate does not have, a plain server behind an https URL), an http:// URL, the
+// collector's answers, and a buffer flushed and run over https.
+//
+// This program needs the crypto backend of the toolchain: scripts/test.sh skips it on a
+// toolchain without one.
+import core.sys
+import std.bytes
+import std.fs
+import std.io
+import std.net
+import std.task
+import std.time
+import http
+import http.secure
+import http.server
+import tracing
+import tracing.otlp
+import tracing.otlppb
+import tracing.otlptls
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+type Seen = { requests: List[http.Request], answers: List[http.Response] }
+
+fn collector_app(st: Mutex[Seen]) -> http.Handler {
+    |req: http.Request| -> http.Response {
+        st.modify(|inout s: Seen| -> http.Response {
+            s.requests.push(req.copy())
+            if s.answers.len() == 0 {
+                if req.header("content-type").unwrap_or(List.new()) == lit("application/json") { return http.json_response(200, lit("{{}}")) }
+                return http.respond(200, "application/x-protobuf", List.new())
+            }
+            let a = s.answers[0].copy()
+            let mut rest: List[http.Response] = List.new()
+            for i in 1..s.answers.len() { rest.push(s.answers[i].copy()) }
+            s.answers = rest
+            a
+        })
+    }
+}
+
+fn answer(st: Mutex[Seen], resp: http.Response) {
+    st.modify(|inout s: Seen| -> () { s.answers.push(resp.copy()) })
+}
+
+fn requests(st: Mutex[Seen]) -> List[http.Request] {
+    st.modify(|inout s: Seen| -> List[http.Request] {
+        let out = s.requests.copy()
+        s.requests = List.new()
+        out
+    })
+}
+
+type Rig = { srv: server.Server, tok: task.Token, th: Task[server.Stats], port: i32 }
+
+fn start(cfg: server.Config, st: Mutex[Seen]) -> Rig uses io, net, clock, threads {
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let tok = task.root()
+    let t = tok
+    let th = spawn(|| -> server.Stats { srv.serve(collector_app(st), t).unwrap() })
+    Rig(srv, tok, th, srv.port())
+}
+
+fn stop(r: Rig) -> i64 uses io {
+    r.tok.cancel()
+    r.th.join().requests
+}
+
+fn url(scheme: str, host: str, port: i32, path: str) -> List[u8] {
+    let mut u = lit(scheme)
+    bytes.append(inout u, lit("://"))
+    bytes.append(inout u, lit(host))
+    u.push(58)
+    bytes.append(inout u, bytes.from_u64(port as u64))
+    bytes.append(inout u, lit(path))
+    u
+}
+
+fn trust(root: str) -> secure.ClientTls uses fs {
+    secure.client_roots_pem(fs.read(sys.lit(root)).unwrap()).unwrap()
+}
+
+fn show_receipt(r: Result[otlp.Receipt, otlp.Failure]) uses io {
+    match r {
+        Ok(x) => print("accepted, rejected={x.rejected} message=[{x.message}]")
+        Err(f) => print("failed: status={f.status} retry={f.retry} [{f.message}]")
+    }
+}
+
+// a failure before any answer: the reason is eider-tls's or the system's text, so only that
+// there is one is printed
+fn show_refusal(r: Result[otlp.Receipt, otlp.Failure]) uses io {
+    match r {
+        Ok(x) => print("accepted, rejected={x.rejected}")
+        Err(f) => print("failed: status={f.status} retry={f.retry} reason given={f.message.len() > 0}")
+    }
+}
+
+fn show_endpoint(r: Result[otlptls.Endpoint, String]) uses io {
+    match r {
+        Ok(ep) => {
+            io.out(lit("https="))
+            io.out(if ep.to.secure { lit("true host=") } else { lit("false host=") })
+            io.out(ep.to.host)
+            io.out(lit(" port="))
+            io.out(bytes.from_u64(ep.to.port as u64))
+            io.out(lit(" path="))
+            io.out(ep.plain.path)
+            print(" protobuf={ep.protobuf} timeout_ms={ep.plain.timeout.as_ms()} max_batch={ep.plain.max_batch}")
+        }
+        Err(why) => print("not an endpoint: {why}")
+    }
+}
+
+fn sample_spans() -> List[tracing.SpanData] uses io, clock {
+    let c = tracing.collector()
+    let tr = tracing.tracer(c.exporter()).with_ids(tracing.seeded(7)).with_clock(tracing.steps(1793536496788000000, 1000000)).with_scope("shop")
+    let root = tr.start_kind("GET /todos/:id", tracing.Server, tracing.none())
+    root.int("http.response.status_code", 200)
+    let db = root.child_kind("SELECT todos", tracing.Client)
+    db.fail(String.from("connection reset"))
+    db.end()
+    root.end()
+    c.spans()
+}
+
+fn main() uses io, clock, net, threads, fs {
+    let seen = Mutex.new(Seen(List.new(), List.new()))
+    let mut cfg = server.config()
+    cfg.log = None
+    cfg.secure = Some(secure.server_from_files(String.from("tests/pki/edchain.pem"), String.from("tests/pki/ed.key")).unwrap().acceptor())
+    let rig = start(cfg, seen)
+    let good = trust("tests/pki/root.pem")
+    let spans = sample_spans()
+    let resource = tracing.attrs().text("service.name", String.from("todos"))
+
+    print("-- endpoints from URLs")
+    show_endpoint(otlptls.endpoint(lit("https://collector.example:4318/v1/traces"), good))
+    show_endpoint(otlptls.endpoint(lit("https://collector.example"), good))
+    show_endpoint(otlptls.endpoint(lit("https://collector.example/"), good))
+    show_endpoint(otlptls.endpoint(lit("http://127.0.0.1:4318/otlp/v1/traces?tenant=a"), good))
+    show_endpoint(otlptls.endpoint(lit("https://[::1]:4318"), good).map(|e: otlptls.Endpoint| -> otlptls.Endpoint { e.with_protobuf().with_timeout(time.seconds(3)).with_max_batch(64) }))
+    show_endpoint(otlptls.endpoint(lit("wss://collector.example/v1/traces"), good))
+    show_endpoint(otlptls.endpoint(lit("collector.example:4318"), good))
+    show_endpoint(otlptls.endpoint(lit("https://user@collector.example/"), good))
+
+    print("-- JSON over https, the server verified against the root")
+    let ep = otlptls.endpoint(url("https", "127.0.0.1", rig.port, ""), good).unwrap().with_resource(resource).with_header("X-Api-Key", lit("secret")).with_timeout(time.seconds(5))
+    show_receipt(ep.send(spans))
+    let got = requests(seen)[0].copy()
+    io.outln(got.method)
+    io.outln(got.target)
+    io.outln(got.header("content-type").unwrap())
+    io.outln(got.header("x-api-key").unwrap())
+    let over = got.get_ctx("tls").is_some()
+    print("arrived over TLS: {over}")
+    print("the body is otlp.payload: {got.body == otlp.payload(resource, spans)}")
+    let built = ep.request(spans)
+    print("request: {built.body == got.body} {built.keep_alive}")
+
+    print("-- protobuf over https, to the path of the URL")
+    let pb = otlptls.endpoint(url("https", "127.0.0.1", rig.port, "/custom/traces"), good).unwrap().with_resource(resource).with_protobuf().with_timeout(time.seconds(5))
+    show_receipt(pb.send(spans))
+    let got2 = requests(seen)[0].copy()
+    io.outln(got2.target)
+    io.outln(got2.header("content-type").unwrap())
+    print("the body is otlppb.payload: {got2.body == otlppb.payload(resource, spans)}")
+    print("request: {pb.request(spans).body == got2.body}")
+    print("back to JSON: {pb.with_json().request(spans).body == otlp.payload(resource, spans)}")
+
+    print("-- by name: localhost is resolved, sent as SNI and checked against the certificate")
+    let named = otlptls.endpoint(url("https", "localhost", rig.port, "/v1/traces"), good).unwrap().with_timeout(time.seconds(5))
+    show_receipt(named.send(spans))
+    let got3 = requests(seen)[0].copy()
+    let want3 = lit("localhost:")
+    let host3 = got3.header("host").unwrap()
+    print("Host names it: {bytes.starts_with(host3, want3)}")
+
+    print("-- the collector's answers over https")
+    answer(seen, http.json_response(200, lit("{{\"partialSuccess\":{{\"rejectedSpans\":\"1\",\"errorMessage\":\"one too old\"}}}}")))
+    answer(seen, http.json_response(503, lit("{{\"code\":14,\"message\":\"restarting\"}}")))
+    answer(seen, http.json_response(400, lit("{{\"code\":3,\"message\":\"bad request\"}}")))
+    for i in 0..3 { show_receipt(ep.send(spans)) }
+    print(requests(seen).len())
+
+    print("-- refused before any request: an untrusted root, a name the certificate lacks, no TLS on the other side")
+    let other = otlptls.endpoint(url("https", "127.0.0.1", rig.port, ""), trust("tests/pki/other-root.pem")).unwrap().with_timeout(time.seconds(5))
+    show_refusal(other.send(spans))
+    let wrong = otlptls.endpoint(url("https", "127.0.0.2", rig.port, ""), good).unwrap().with_timeout(time.seconds(5))
+    show_refusal(wrong.send(spans))
+    print("requests the collector saw: {requests(seen).len()}")
+    let plain_seen = Mutex.new(Seen(List.new(), List.new()))
+    let mut pcfg = server.config()
+    pcfg.log = None
+    let plain = start(pcfg, plain_seen)
+    let to_plain = otlptls.endpoint(url("https", "127.0.0.1", plain.port, ""), good).unwrap().with_timeout(time.seconds(3))
+    show_refusal(to_plain.send(spans))
+    print("requests the plain server saw: {requests(plain_seen).len()}")
+
+    print("-- an http:// URL: sent in the clear")
+    let clear = otlptls.endpoint(url("http", "127.0.0.1", plain.port, "/v1/traces"), good).unwrap().with_resource(resource).with_protobuf().with_timeout(time.seconds(5))
+    show_receipt(clear.send(spans))
+    let got4 = requests(plain_seen)[0].copy()
+    let over4 = got4.get_ctx("tls").is_some()
+    print("arrived over TLS: {over4} the body is otlppb.payload: {got4.body == otlppb.payload(resource, spans)}")
+
+    print("-- a buffer over https: batches, the spans kept while the collector cannot be verified")
+    let buf = tracing.buffer(16)
+    let tr = tracing.tracer(buf.exporter()).with_ids(tracing.seeded(9)).with_clock(tracing.steps(0, 1))
+    for i in 0..5 {
+        let s = tr.root("queued")
+        s.int("i", i as i64)
+        s.end()
+    }
+    let f0 = otlptls.flush(buf, other.with_max_batch(2))
+    print("sent={f0.sent} lost={f0.lost} retry={f0.failure.unwrap().retry} queued={buf.len()}")
+    let f1 = otlptls.flush(buf, ep.with_max_batch(2))
+    print("sent={f1.sent} lost={f1.lost} failed={f1.failure.is_some()} requests={requests(seen).len()} queued={buf.len()}")
+    for i in 0..3 {
+        let s = tr.root("again")
+        s.end()
+    }
+    answer(seen, http.respond(200, "application/x-protobuf", List.new()))
+    answer(seen, http.respond(503, "application/x-protobuf", List.new()))
+    let f2 = otlptls.flush(buf, pb.with_max_batch(2))
+    print("sent={f2.sent} lost={f2.lost} retry={f2.failure.unwrap().retry} queued={buf.len()}")
+    let f3 = otlptls.flush(buf, pb.with_max_batch(2))
+    print("sent={f3.sent} lost={f3.lost} failed={f3.failure.is_some()} queued={buf.len()}")
+    let unused = requests(seen)
+
+    print("-- run: flushes until its token is cancelled, then once more")
+    let halt = task.root()
+    let (b3, e3, s3) = (buf, ep, halt)
+    let sender = spawn(|| -> i64 { otlptls.run(b3, e3, time.millis(20), s3).sent })
+    let a = tr.root("first")
+    a.end()
+    let dl = time.after_ms(5000)
+    while seen.get().requests.len() == 0 && !dl.expired() { time.sleep_ms(2) }
+    print(seen.get().requests.len() >= 1)
+    let b = tr.root("last")
+    b.end()
+    halt.cancel()
+    print(sender.join())
+    print(buf.len())
+    print(stop(rig) > 0)
+    print(stop(plain) > 0)
+}

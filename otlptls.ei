@@ -1,0 +1,147 @@
+//! tracing/otlptls: the OTLP/HTTP exporter for an endpoint given as a URL, `https://` included,
+//! over eider-http's TLS client (`http/secure`, which is eider-tls).
+//!
+//!     let tls = secure.client_system().unwrap()                       // or secure.client_roots_pem(pem)
+//!     let ep = otlptls.endpoint("https://collector.example:4318/v1/traces".bytes(), tls).unwrap().with_service("checkout")
+//!     let buf = tracing.buffer(2048)
+//!     let tr = tracing.tracer(buf.exporter())
+//!     ...
+//!     let f = otlptls.flush(buf, ep)                                   // or otlptls.run(buf, ep, every, stop) on a task
+//!
+//! `tracing/otlp` and `tracing/otlppb` send to a `net.Addr` over plain HTTP and are unchanged.
+//! This module is the same exporter for a URL:
+//!
+//! - `https://host[:port]/path`: TCP to the host (a name is resolved; a literal address works),
+//!   then TLS 1.3 with the server verified as the `secure.ClientTls` says (`client_system()`:
+//!   the operating system's CA bundle; `client_roots_pem(pem)`: exactly those roots; a client
+//!   certificate with `ClientTls.with_identity`) and against the host name of the URL, which is
+//!   also sent as SNI. `http://` URLs are sent in the clear (the `ClientTls` is then unused), so
+//!   one configuration value can name either;
+//! - the port is the URL's, else 443 or 80. The path is the URL's as it is (collectors serve
+//!   `/v1/traces`); a URL with no path at all gets `/v1/traces`;
+//! - JSON by default; `with_protobuf()` sends `application/x-protobuf` (tracing/otlppb's
+//!   encoding). Answers are read as tracing/otlp and tracing/otlppb read them;
+//! - one connection per batch, closed afterwards (no pool, no keep-alive, no HTTP/2), with the
+//!   endpoint's timeout over connecting, the handshake and the exchange together;
+//! - failures are tracing/otlp's `Failure`: one before any answer (the name does not resolve,
+//!   the connection is refused, the handshake fails, the certificate is not trusted or not for
+//!   that name, the deadline) has status 0 and `retry` true, so `flush` puts the spans back
+//!   into the buffer, which stays bounded. A certificate that is wrong will be wrong again:
+//!   look at `Flushed.failure`.
+//!
+//! A program that imports this module links the crypto backend of the toolchain.
+
+import core.sys
+import std.net
+import std.task
+import std.time
+import http
+import http.client
+import http.secure
+import tracing
+import tracing.otlp
+import tracing.otlppb
+
+/// Where the spans go (`endpoint`), and how: `to` is the parsed URL, `tls` the trust for
+/// https, `protobuf` the encoding, `plain` everything tracing/otlp's endpoint holds (path,
+/// headers, resource, timeout, batch size; its address is not used).
+pub type Endpoint = {
+    to: secure.Url,
+    tls: secure.ClientTls,
+    protobuf: bool,
+    plain: otlp.Endpoint,
+}
+
+/// The endpoint at `url` (`https://...` or `http://...`; bytes: `"https://...".bytes()`),
+/// trusting what `tls` says: JSON, no extra headers, an empty resource, 10 s per request,
+/// 512 spans per batch. Err for a URL that is not one (`secure.parse_url`) or is `ws(s)://`.
+pub fn endpoint(url: List[u8], tls: secure.ClientTls) -> Result[Endpoint, String] {
+    let u = secure.parse_url(url.copy())?
+    if u.ws { return Err(String.from("otlptls: the endpoint must be an http:// or https:// URL")) }
+    let mut plain = otlp.endpoint(net.ipv4(0, 0, 0, 0, 0))
+    let bare = url_has_no_path(url)
+    plain.path = if bare { sys.lit("/v1/traces") } else { u.target.copy() }
+    Ok(Endpoint(u, tls, false, plain))
+}
+
+/// `endpoint`, trusting the operating system's CA bundle (read now).
+pub fn system(url: List[u8]) -> Result[Endpoint, String] uses fs {
+    let tls = secure.client_system()?
+    endpoint(url, tls)
+}
+
+// nothing after the authority: no `/`, `?` or `#` once the scheme's `//` is past
+fn url_has_no_path(url: List[u8]) -> bool {
+    let mut slashes = 0
+    for ch in url {
+        if ch == 47 { slashes += 1 }
+        if ch == 63 || ch == 35 { return false }
+    }
+    slashes <= 2
+}
+
+impl Endpoint {
+    /// A header every request carries (an API key, a tenant).
+    fn with_header(self, name: str, value: List[u8]) -> Endpoint { Endpoint(self.to, self.tls, self.protobuf, self.plain.with_header(name, value)) }
+
+    /// The resource attributes: what produced the spans.
+    fn with_resource(self, a: tracing.Attrs) -> Endpoint { Endpoint(self.to, self.tls, self.protobuf, self.plain.with_resource(a)) }
+
+    /// Sets the resource attribute `service.name`.
+    fn with_service(self, name: str) -> Endpoint { Endpoint(self.to, self.tls, self.protobuf, self.plain.with_service(name)) }
+
+    fn with_timeout(self, d: time.Duration) -> Endpoint { Endpoint(self.to, self.tls, self.protobuf, self.plain.with_timeout(d)) }
+
+    fn with_max_batch(self, n: usize) -> Endpoint { Endpoint(self.to, self.tls, self.protobuf, self.plain.with_max_batch(n)) }
+
+    /// Sends `application/x-protobuf` (tracing/otlppb) instead of JSON.
+    fn with_protobuf(self) -> Endpoint { Endpoint(self.to, self.tls, true, self.plain) }
+
+    /// Sends JSON (the default).
+    fn with_json(self) -> Endpoint { Endpoint(self.to, self.tls, false, self.plain) }
+
+    /// The request for `spans`: a `POST` to the URL's path with the body in the endpoint's
+    /// encoding and its headers (the `Host` header is added when it is sent).
+    fn request(self, spans: List[tracing.SpanData]) -> http.Request {
+        if self.protobuf { otlppb.request(self.plain, spans) } else { self.plain.request(spans) }
+    }
+
+    /// Sends `spans` as one request on a new connection and reads the collector's answer.
+    fn send(self, spans: List[tracing.SpanData]) -> Result[otlp.Receipt, otlp.Failure] uses net, io, clock {
+        let dl = time.after(self.plain.timeout)
+        let mut req = if self.protobuf { otlppb.request(self.plain, List.new()) } else { self.plain.request(spans) }
+        if self.protobuf {
+            req.body = match otlppb.encode(self.plain.resource, spans) {
+                Ok(b) => b
+                Err(why) => { return Err(otlp.Failure(0, why, false)) }
+            }
+        }
+        let connector = if self.to.secure { Some(self.tls.connector(self.to.host.copy())) } else { None }
+        let mut conn = match client.connect_bytes(self.to.host.copy(), self.to.port, http.limits(), connector, dl) {
+            Ok(c) => c
+            Err(why) => { return Err(otlp.Failure(0, why, true)) }
+        }
+        let got = conn.request(req, dl)
+        conn.close()
+        match got {
+            Ok(resp) => if self.protobuf { otlppb.receipt(resp) } else { otlp.receipt(resp) }
+            Err(why) => Err(otlp.Failure(0, why, true))
+        }
+    }
+}
+
+/// `ep.send` as a value, for `otlp.flush_with` and `otlp.run_with`.
+pub fn sender(ep: Endpoint) -> otlp.Sender uses net, io, clock {
+    |spans: List[tracing.SpanData]| -> Result[otlp.Receipt, otlp.Failure] { ep.send(spans) }
+}
+
+/// Sends everything `buf` holds to `ep`, in batches, as `otlp.flush` does.
+pub fn flush(buf: tracing.Buffer, ep: Endpoint) -> otlp.Flushed uses net, io, clock {
+    otlp.flush_with(buf, ep.plain.max_batch, sender(ep))
+}
+
+/// Flushes `buf` to `ep` every `every` until `stop` is cancelled, then once more, and returns
+/// the totals. Run it on a task of its own.
+pub fn run(buf: tracing.Buffer, ep: Endpoint, every: time.Duration, stop: task.Token) -> otlp.Flushed uses net, io, clock {
+    otlp.run_with(buf, ep.plain.max_batch, sender(ep), every, stop)
+}

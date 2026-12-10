@@ -1,0 +1,137 @@
+-- a GET through the pool: a client span below the caller's, its context on the request
+200
+GET kind=client span=dfd64551e2e186eb parent=27e8ac81e7bc3b89 status=Unset
+  http.request.method = Text("GET")
+  url.scheme = Text("http")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  url.path = Text("/hello")
+  http.response.status_code = Int(200)
+child of the caller's span: true
+the server saw the span's traceparent: true
+and the trace's tracestate: true
+requests seen: 1, each with the span's traceparent: true
+-- a relative URL: scheme, address and port from the base, the path from the response
+200
+GET kind=client span=f53a29a2695577c0 parent=27e8ac81e7bc3b89 status=Unset
+  http.request.method = Text("GET")
+  url.scheme = Text("http")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  http.response.status_code = Int(200)
+  url.path = Text("/api/users/7")
+requests seen: 1, each with the span's traceparent: true
+-- a chain of redirects: one span, the count and where the answer came from
+200
+1
+GET kind=client span=1b4c1de5e260702b parent=27e8ac81e7bc3b89 status=Unset
+  http.request.method = Text("GET")
+  url.scheme = Text("http")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  url.path = Text("/chain/2")
+  http.response.status_code = Int(200)
+  http.redirects = Int(3)
+  event redirected
+    url.scheme = Text("http")
+    server.address = Text("127.0.0.1")
+    server.port = (set)
+    url.path = Text("/hello")
+exchanges the pool made: 4
+requests seen: 4, each with the span's traceparent: true
+-- a redirect to another origin: the trace context goes there too
+GET kind=client span=d6a4ec196a4061af parent=27e8ac81e7bc3b89 status=Unset
+  http.request.method = Text("GET")
+  url.scheme = Text("http")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  url.path = Text("/elsewhere")
+  http.response.status_code = Int(200)
+  http.redirects = Int(1)
+  event redirected
+    url.scheme = Text("http")
+    server.address = Text("127.0.0.1")
+    server.port = (set)
+    url.path = Text("/hello")
+the other server saw the span's traceparent: true
+requests seen: 2, each with the span's traceparent: true
+-- a POST answered 303: the span keeps the method that was asked for
+200
+POST kind=client span=7161c94bf7973371 parent=27e8ac81e7bc3b89 status=Unset
+  http.request.method = Text("POST")
+  url.scheme = Text("http")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  url.path = Text("/submit")
+  http.response.status_code = Int(200)
+  http.redirects = Int(1)
+  event redirected
+    url.scheme = Text("http")
+    server.address = Text("127.0.0.1")
+    server.port = (set)
+    url.path = Text("/hello")
+requests seen: 2, each with the span's traceparent: true
+-- redirects not followed (max_redirects 0): the 3xx is the answer
+302
+GET kind=client span=845c091421549e4a parent=27e8ac81e7bc3b89 status=Unset
+  http.request.method = Text("GET")
+  url.scheme = Text("http")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  url.path = Text("/chain/2")
+  http.response.status_code = Int(302)
+requests seen: 1, each with the span's traceparent: true
+-- a 503 fails the span
+503
+GET kind=client span=3aa90b5d1da84494 parent=27e8ac81e7bc3b89 status=Failed("HTTP status 503")
+  http.request.method = Text("GET")
+  url.scheme = Text("http")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  url.path = Text("/broken")
+  http.response.status_code = Int(503)
+requests seen: 1, each with the span's traceparent: true
+-- Errs fail the span with the pool's reason
+true
+GET kind=client span=870ed6c1c956ee44 parent=27e8ac81e7bc3b89 status=Failed("too many redirects (the limit is 2)")
+  http.request.method = Text("GET")
+  url.scheme = Text("http")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  url.path = Text("/loop")
+requests seen: 3, each with the span's traceparent: true
+true
+GET kind=client span=88e12c067aa132ef parent=27e8ac81e7bc3b89 status=Failed("unsupported URL scheme")
+  http.request.method = Text("GET")
+true
+GET kind=client span=203670d0e4681933 parent=27e8ac81e7bc3b89 status=Failed("a relative URL needs a base URL (Client.with_base)")
+  http.request.method = Text("GET")
+-- trace headers already on the call or the client are replaced
+the span's traceparent arrived: true tracestate: true
+requests seen: 1, each with the span's traceparent: true
+X-Keep
+traceparent
+tracestate
+the call itself is unchanged: 2
+an invalid context adds nothing: 2
+-- the caller did not sample: nothing is recorded, the flag travels on
+0
+traceparent=00-0af7651916cd43dd8448eb211c80319c-
+-00 tracestate=none
+requests seen: 2, the same traceparent on both: true
+-- no caller span: the client span starts a trace
+200
+same trace as its parent: true
+-- begin and finish, with an attribute of the caller's in between
+200
+GET kind=client span=b7b8153b6edaeddb parent=27e8ac81e7bc3b89 status=Unset
+  http.request.method = Text("GET")
+  url.scheme = Text("http")
+  server.address = Text("127.0.0.1")
+  server.port = (set)
+  url.path = Text("/hello")
+  peer.service = Text("stock")
+  http.response.status_code = Int(200)
+requests seen: 1, each with the span's traceparent: true
+true
+true
