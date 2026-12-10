@@ -1,11 +1,11 @@
 [package]
 name = "tracing"
-version = "0.10.0"
+version = "0.10.1"
 eider = "0.10"
-description = "Distributed tracing: spans with attributes and events, an explicit context that crosses tasks and thread pools, W3C Trace Context, samplers, a JSON-lines and an OTLP/HTTP JSON exporter, middleware for eider-http and eider-rpc, trace ids on eider-logging records"
+description = "Distributed tracing: spans with attributes and events, an explicit context that crosses tasks and thread pools, W3C Trace Context, samplers, a JSON-lines exporter and OTLP/HTTP exporters (JSON or Protobuf, also over TLS), middleware for eider-http (server, client, pooled client) and eider-rpc (JSON-RPC, gRPC), trace ids on eider-logging records"
 
-# the server and client middleware (httpmw.ei, rpcmw.ei) and the OTLP exporter's HTTP client (otlp.ei): sockets and
-# deadlines. A grant is checked against what the program loads of http, so it grants what http's modules use
+# the server and client middleware (httpmw.ei, poolmw.ei, rpcmw.ei, grpcmw.ei) and the OTLP exporters' HTTP client
+# (otlp.ei, otlppb.ei, otlptls.ei, which also uses its TLS client, http/secure): sockets and deadlines. A grant is checked against what the program loads of http, so it grants what http's modules use
 [deps.http]
 git = "https://github.com/klxdev/eider-http.git"
 version = "0.10.0"
@@ -22,8 +22,15 @@ git = "https://github.com/klxdev/eider-logging.git"
 version = "0.10.0"
 uses = ["io", "clock"]
 
-# the JSON-RPC handler and the client's request and reply halves (rpcmw.ei); eider-pkg holds the grant to what rpc uses
+# the JSON-RPC handler and the client's request and reply halves (rpcmw.ei), the gRPC services, server and client
+# (grpcmw.ei); eider-pkg holds the grant to what rpc uses
 [deps.rpc]
 git = "https://github.com/klxdev/eider-rpc.git"
 version = "0.10.0"
 uses = ["clock", "io", "net", "threads"]
+
+# the OTLP trace messages as Protocol Buffers (otlppb.ei), from records that derive their schema
+# (eider-proto 0.10.1); pure, granted nothing
+[deps.proto]
+git = "https://github.com/klxdev/eider-proto.git"
+version = "0.10.1"

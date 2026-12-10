@@ -1,0 +1,173 @@
+-- a unary call: client span, traceparent in the metadata, server span, the method's own span
+ok bolt 7
+[server] read shelf kind=internal span=39c603df0700d30d parent=1f6f6c8decc13e92 remote=true state=[rojo=00f067aa0ba902b7] status=Unset
+[server] shop.Stock/Get kind=server span=c687d462a50bc89a parent=1f6f6c8decc13e92 remote=true state=[rojo=00f067aa0ba902b7] status=Unset
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Get")
+  rpc.grpc.status_code = Int(0)
+[client] shop.Stock/Get kind=client span=1f6f6c8decc13e92 parent=967dba0b719c2f41 remote=false state=[rojo=00f067aa0ba902b7] status=Unset
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Get")
+  server.port = Int(50051)
+  server.address = Text("stock.internal")
+  rpc.grpc.status_code = Int(0)
+[client] restock kind=internal span=967dba0b719c2f41 parent=b7ad6b7169203331 remote=true state=[rojo=00f067aa0ba902b7] status=Unset
+one trace: true
+the method's span has the caller's client span as its parent, like the server span: true
+the server's parent is the client span: true
+the client span's parent is the job: true
+-- NOT_FOUND: the caller's doing; it fails the client span, not the server span
+NOT_FOUND: no such item
+[server] shop.Stock/Missing kind=server span=1139fd5694aac492 parent=5fc468e3fa43f985 remote=true state=[] status=Unset
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Missing")
+  rpc.grpc.status_code = Int(5)
+[client] shop.Stock/Missing kind=client span=5fc468e3fa43f985 parent=f5468100698e7544 remote=false state=[] status=Failed("NOT_FOUND: no such item")
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Missing")
+  server.port = Int(50051)
+  server.address = Text("stock.internal")
+  rpc.grpc.status_code = Int(5)
+-- every status: which side it fails
+0 OK: server failed=false client failed=false | table: false false | codes agree=true
+1 CANCELLED: server failed=false client failed=true | table: false true | codes agree=true
+2 UNKNOWN: server failed=true client failed=true | table: true true | codes agree=true
+3 INVALID_ARGUMENT: server failed=false client failed=true | table: false true | codes agree=true
+4 DEADLINE_EXCEEDED: server failed=true client failed=true | table: true true | codes agree=true
+5 NOT_FOUND: server failed=false client failed=true | table: false true | codes agree=true
+6 ALREADY_EXISTS: server failed=false client failed=true | table: false true | codes agree=true
+7 PERMISSION_DENIED: server failed=false client failed=true | table: false true | codes agree=true
+8 RESOURCE_EXHAUSTED: server failed=false client failed=true | table: false true | codes agree=true
+9 FAILED_PRECONDITION: server failed=false client failed=true | table: false true | codes agree=true
+10 ABORTED: server failed=false client failed=true | table: false true | codes agree=true
+11 OUT_OF_RANGE: server failed=false client failed=true | table: false true | codes agree=true
+12 UNIMPLEMENTED: server failed=true client failed=true | table: true true | codes agree=true
+13 INTERNAL: server failed=true client failed=true | table: true true | codes agree=true
+14 UNAVAILABLE: server failed=true client failed=true | table: true true | codes agree=true
+15 DATA_LOSS: server failed=true client failed=true | table: true true | codes agree=true
+16 UNAUTHENTICATED: server failed=false client failed=true | table: false true | codes agree=true
+-- a handler that traps: INTERNAL on both sides, the trap is an event of the server span
+INTERNAL: the handler failed
+spans: 2
+[server] shop.Stock/Trap INTERNAL status=Failed("INTERNAL: the handler failed") events=1
+[client] shop.Stock/Trap INTERNAL status=Failed("INTERNAL: the handler failed") events=0
+-- and the connection still serves
+ok washer 7
+spans: 3
+[server] shop.Stock/Get OK status=Unset events=0
+[server] read shelf - status=Unset events=0
+[client] shop.Stock/Get OK status=Unset events=0
+-- a deadline shorter than the work
+DEADLINE_EXCEEDED: the deadline passed
+[client] shop.Stock/Slow DEADLINE_EXCEEDED status=Failed("DEADLINE_EXCEEDED: the deadline passed")
+[server] shop.Stock/Slow CANCELLED or DEADLINE_EXCEEDED: true
+-- an unknown method and an unknown service: rpc/grpc answers, the layer still has a span
+true
+true
+[server] shop.Stock/Nope kind=server remote=true status=Failed("UNIMPLEMENTED: unknown service or method")
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Nope")
+  rpc.grpc.status_code = Int(12)
+[client] shop.Stock/Nope failed=true
+[server] other.Svc/Get kind=server remote=true status=Failed("UNIMPLEMENTED: unknown service or method")
+  rpc.system = Text("grpc")
+  rpc.service = Text("other.Svc")
+  rpc.method = Text("Get")
+  rpc.grpc.status_code = Int(12)
+[client] other.Svc/Get failed=true
+-- server streaming: one span each side for the whole stream
+tick1 tick2 tick3 
+ended before done: 2
+[server] shop.Stock/Count kind=server remote=true status=Unset
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Count")
+  rpc.grpc.status_code = Int(0)
+[client] shop.Stock/Count kind=client remote=false status=Unset
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Count")
+  server.port = Int(50051)
+  server.address = Text("stock.internal")
+  rpc.grpc.status_code = Int(0)
+-- client streaming
+ok sum 55
+[server] shop.Stock/Sum kind=server remote=true status=Unset
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Sum")
+  rpc.grpc.status_code = Int(0)
+[client] shop.Stock/Sum kind=client remote=false status=Unset
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Sum")
+  server.port = Int(50051)
+  server.address = Text("stock.internal")
+  parts = Int(10)
+  rpc.grpc.status_code = Int(0)
+-- bidirectional, ended by the server with a status that fails both spans
+ok a 1
+DATA_LOSS: a negative count
+spans: 2
+[server] shop.Stock/Echo DATA_LOSS status=Failed("DATA_LOSS: a negative count") events=0
+[client] shop.Stock/Echo DATA_LOSS status=Failed("DATA_LOSS: a negative count") events=0
+-- bidirectional, ended well
+ok a 1
+true
+spans: 2
+[server] shop.Stock/Echo OK status=Unset events=0
+[client] shop.Stock/Echo OK status=Unset events=0
+-- the client cancels a call: its span is CANCELLED
+spans: 2
+[server] shop.Stock/Echo CANCELLED status=Unset events=0
+[client] shop.Stock/Echo CANCELLED status=Failed("CANCELLED: cancelled by the caller") events=0
+-- a call released before it ended: CANCELLED too
+ok tick 1
+[server] shop.Stock/Count ended
+[client] shop.Stock/Count CANCELLED status=Failed("CANCELLED: released before the call ended")
+-- a call that cannot start: the connection is gone
+true
+true
+spans: 2 failed: true server.address: Some(Text("stock.internal")) server.port: Some(Int(50051))
+-- the caller did not sample: nothing is recorded, the flag travels on
+ok bolt 7
+0
+-- no parent on the wire: the server starts a trace
+ok bolt 7
+spans: 2 server is a root: true remote=false
+-- the middleware form: gRPC streams are traced, the rest goes on
+ok bolt 7
+true
+404
+not gRPC: 1
+[server] shop.Stock/Get OK status=Unset
+[server] shop.Stock/Nope UNIMPLEMENTED status=Failed("UNIMPLEMENTED: unknown service or method")
+-- the traced service itself: a method that returns after its deadline; the one-shot forms are not wrapped
+returned ok: true messages out: 1
+[server] shop.Stock/Get kind=server remote=true status=Failed("DEADLINE_EXCEEDED: the deadline passed")
+  rpc.system = Text("grpc")
+  rpc.service = Text("shop.Stock")
+  rpc.method = Text("Get")
+  rpc.grpc.status_code = Int(4)
+true server spans: 0 name: shop.Stock methods: 8
+-- metadata, inject, extract, split_method
+x-token: abc
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+tracestate: rojo=1
+true false
+3
+0
+1
+true true true rojo=1
+rojo=1,congo=2
+[/shop.Stock/Get] -> [shop.Stock] [Get]
+[shop.Stock/Get] -> [shop.Stock] [Get]
+[/a/b/c] -> [a/b] [c]
+[nothing] -> [] []
+[] -> [] []
+[/] -> [] []

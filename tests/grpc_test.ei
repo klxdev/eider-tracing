@@ -1,0 +1,407 @@
+// tracing/grpcmw end to end, in one process: a gRPC server (rpc/grpc behind grpcmw.handler)
+// and a client on a socket pair. A unary call: the client span's traceparent travels in the
+// request metadata, the server span continues it, the method starts a span of the same trace
+// from its metadata. Then the statuses (which fail a server span and which a client span), a trap, a
+// deadline, an unknown method, the three streaming kinds, a call cancelled and one released
+// early, a caller that did not sample, the middleware form, and the helpers.
+import core.sys
+import std.bytes
+import std.fd
+import std.io
+import std.net
+import std.serialization
+import std.task
+import std.time
+import http
+import http.h2
+import http.transport
+import proto
+import rpc.def
+import rpc.grpc
+import tracing
+import tracing.grpcmw
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "shop.Item")]
+type Item = { @[proto(tag = 1)] name: String, @[proto(tag = 2)] n: i64 }
+
+fn item(name: str, n: i64) -> Item { Item(String.from(name), n) }
+
+fn id(b: List[u8]) -> String { String.from_bytes(b.copy()).unwrap() }
+
+fn show(s: tracing.SpanData) uses io {
+    let parent = if s.parent_id.len() > 0 { id(s.parent_id) } else { String.from("-") }
+    print("[{s.scope}] {s.name} kind={tracing.kind_name(s.kind)} span={s.ctx.span_id_text()} parent={parent} remote={s.parent_remote} state=[{id(s.ctx.tracestate)}] status={s.status}")
+    for a in s.attrs { print("  {a.key} = {a.value}") }
+    for e in s.events { print("  event {e.name}") }
+}
+
+/// A span without its ids.
+fn plain(s: tracing.SpanData) uses io {
+    print("[{s.scope}] {s.name} kind={tracing.kind_name(s.kind)} remote={s.parent_remote} status={s.status}")
+    for a in s.attrs { print("  {a.key} = {a.value}") }
+}
+
+fn failed(s: tracing.SpanData) -> bool {
+    match s.status {
+        tracing.Failed(m) => true
+        _ => false
+    }
+}
+
+/// Waits until `n` spans have ended.
+fn settle(c: tracing.Collector, n: usize) uses clock {
+    let dl = time.after_ms(5000)
+    while c.len() < n && !dl.expired() { time.sleep_ms(2) }
+}
+
+fn code(s: tracing.SpanData) -> String {
+    match s.attr("rpc.grpc.status_code") {
+        Some(tracing.Int(n)) => def.code_name(n as i32)
+        _ => String.from("-")
+    }
+}
+
+/// One line per span, the server's first (the two sides end in either order when a call is
+/// cut short), once `n` spans have ended.
+fn brief(c: tracing.Collector, n: usize) uses io, clock {
+    settle(c, n)
+    let spans = c.spans()
+    print("spans: {spans.len()}")
+    for want in [tracing.Server, tracing.Internal, tracing.Client] {
+        for s in spans {
+            if s.kind == want { print("[{s.scope}] {s.name} {code(s)} status={s.status} events={s.events.len()}") }
+        }
+    }
+    c.clear()
+}
+
+fn stock(tr: tracing.Tracer) -> def.Service uses io, clock {
+    let ic = def.codec[Item](proto.schema[Item](), "shop.Item")
+    def.service("shop.Stock")
+        .unary("Get", ic, ic, |c: def.Ctx, q: Item| -> Result[Item, def.Status] {
+            // the caller's context, from the call's metadata: the same trace
+            let s = tr.start("read shelf", grpcmw.extract(c.metadata))
+            s.end()
+            Ok(Item(q.name.copy(), 7))
+        })
+        .unary("Missing", ic, ic, |c: def.Ctx, q: Item| -> Result[Item, def.Status] {
+            Err(def.status(def.NOT_FOUND, "no such item"))
+        })
+        .unary("Code", ic, ic, |c: def.Ctx, q: Item| -> Result[Item, def.Status] {
+            if q.n == 0 { return Ok(q) }
+            Err(def.status(q.n as i32, "as asked"))
+        })
+        .unary("Trap", ic, ic, |c: def.Ctx, q: Item| -> Result[Item, def.Status] {
+            let xs: List[i64] = List.new()
+            Ok(Item(q.name.copy(), xs[q.name.len()]))
+        })
+        .unary("Slow", ic, ic, |c: def.Ctx, q: Item| -> Result[Item, def.Status] {
+            let end = time.after_ms(q.n)
+            while !end.expired() && !c.expired() { time.sleep_ms(5) }
+            Ok(q)
+        })
+        .server_stream("Count", ic, ic, |c: def.Ctx, q: Item, out: def.Out[Item]| -> Result[(), def.Status] {
+            let mut i: i64 = 1
+            while i <= q.n {
+                out.send(Item(q.name.copy(), i))?
+                i += 1
+            }
+            Ok(())
+        })
+        .client_stream("Sum", ic, ic, |c: def.Ctx, inp: def.In[Item]| -> Result[Item, def.Status] {
+            let mut total: i64 = 0
+            while true {
+                match inp.recv()? {
+                    Some(x) => { total += x.n }
+                    None => { break }
+                }
+            }
+            Ok(item("sum", total))
+        })
+        .bidi("Echo", ic, ic, |c: def.Ctx, inp: def.In[Item], out: def.Out[Item]| -> Result[(), def.Status] {
+            while true {
+                match inp.recv()? {
+                    Some(x) => {
+                        if x.n < 0 { return Err(def.status(def.DATA_LOSS, "a negative count")) }
+                        out.send(x)?
+                    }
+                    None => { break }
+                }
+            }
+            Ok(())
+        })
+}
+
+type Rig = { ch: grpc.Channel, cl: h2.Client, srv: Task[i32] }
+
+fn start(h: h2.StreamHandler) -> Rig uses net, io, clock, threads {
+    let p = net.pair(net.STREAM).unwrap()
+    let z1 = fd.set_nonblocking(p.r, true)
+    let z2 = fd.set_nonblocking(p.w, true)
+    let sw = h2.wire_of_transport(transport.plain(p.w))
+    let srv = spawn(|| -> i32 {
+        let z = h2.serve(sw, h2.options(), h)
+        0
+    })
+    let cl = h2.connect(h2.wire_of_transport(transport.plain(p.r)), h2.options()).unwrap()
+    Rig(grpc.channel(cl, "stock.internal:50051"), cl, srv)
+}
+
+fn stop(r: Rig) uses io, clock {
+    r.cl.close()
+    let z = r.srv.join()
+}
+
+fn outcome(r: Result[Item, def.Status]) -> String {
+    match r {
+        Ok(x) => "ok {x.name} {x.n}"
+        Err(st) => "{st}"
+    }
+}
+
+fn main() uses net, io, clock, threads {
+    let c = tracing.collector()
+    let tr_srv = tracing.tracer(c.exporter()).with_ids(tracing.seeded(11)).with_scope("server")
+    let tr_cli = tracing.tracer(c.exporter()).with_ids(tracing.seeded(12)).with_scope("client")
+    let ic = def.codec[Item](proto.schema[Item](), "shop.Item")
+    let svcs = List[stock(tr_srv)]
+    let rig = start(grpcmw.handler(tr_srv, svcs))
+    let ch = rig.ch
+    let o = grpc.call_opts()
+
+    print("-- a unary call: client span, traceparent in the metadata, server span, the method's own span")
+    let caller = tracing.extract(Some(sys.lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")), Some(sys.lit("rojo=00f067aa0ba902b7")))
+    let job = tr_cli.start("restock", caller)
+    print(outcome(grpcmw.unary(job, ch, "/shop.Stock/Get", ic, ic, item("bolt", 0), o)))
+    job.end()
+    for s in c.spans() { show(s) }
+    let s1 = c.spans()
+    print("one trace: {s1[0].ctx.trace_id == s1[1].ctx.trace_id && s1[1].ctx.trace_id == s1[2].ctx.trace_id && s1[2].ctx.trace_id == s1[3].ctx.trace_id}")
+    print("the method's span has the caller's client span as its parent, like the server span: {s1[0].parent_id == s1[2].ctx.span_id}")
+    print("the server's parent is the client span: {s1[1].parent_id == s1[2].ctx.span_id}")
+    print("the client span's parent is the job: {s1[2].parent_id == s1[3].ctx.span_id}")
+    c.clear()
+
+    let root = tr_cli.root("statuses")
+    print("-- NOT_FOUND: the caller's doing; it fails the client span, not the server span")
+    print(outcome(grpcmw.unary(root, ch, "/shop.Stock/Missing", ic, ic, item("nut", 0), o)))
+    for s in c.spans() { show(s) }
+    c.clear()
+
+    print("-- every status: which side it fails")
+    for n in 0..17 {
+        let r = grpcmw.unary(root, ch, "/shop.Stock/Code", ic, ic, item("x", n as i64), o)
+        let spans = c.spans()
+        let (server_failed, client_failed) = (failed(spans[0]), failed(spans[1]))
+        print("{n} {code(spans[0])}: server failed={server_failed} client failed={client_failed} | table: {grpcmw.fails_server(n as i32)} {grpcmw.fails_client(n as i32)} | codes agree={code(spans[0]) == code(spans[1])}")
+        c.clear()
+    }
+
+    print("-- a handler that traps: INTERNAL on both sides, the trap is an event of the server span")
+    print(outcome(grpcmw.unary(root, ch, "/shop.Stock/Trap", ic, ic, item("x", 0), o)))
+    brief(c, 2)
+    print("-- and the connection still serves")
+    print(outcome(grpcmw.unary(root, ch, "/shop.Stock/Get", ic, ic, item("washer", 0), o)))
+    brief(c, 3)
+
+    print("-- a deadline shorter than the work")
+    print(outcome(grpcmw.unary(root, ch, "/shop.Stock/Slow", ic, ic, item("x", 2000), o.with_timeout(time.millis(100)))))
+    settle(c, 2)
+    for s in c.spans() {
+        // the server's method ends when the client's reset arrives (CANCELLED) or at its own deadline
+        if s.kind == tracing.Client { print("[{s.scope}] {s.name} {code(s)} status={s.status}") }
+        if s.kind == tracing.Server {
+            let either = code(s) == String.from("CANCELLED") || code(s) == String.from("DEADLINE_EXCEEDED")
+            print("[{s.scope}] {s.name} CANCELLED or DEADLINE_EXCEEDED: {either}")
+        }
+    }
+    c.clear()
+
+    print("-- an unknown method and an unknown service: rpc/grpc answers, the layer still has a span")
+    // (the client sees UNIMPLEMENTED, or a failed send when the answer came before its message left)
+    print(grpcmw.unary(root, ch, "/shop.Stock/Nope", ic, ic, item("x", 0), o).is_err())
+    print(grpcmw.unary(root, ch, "/other.Svc/Get", ic, ic, item("x", 0), o).is_err())
+    settle(c, 4)
+    for s in c.spans() {
+        if s.kind == tracing.Server { plain(s) } else { print("[{s.scope}] {s.name} failed={failed(s)}") }
+    }
+    c.clear()
+
+    print("-- server streaming: one span each side for the whole stream")
+    let sc = grpcmw.server_stream(root, ch, "/shop.Stock/Count", ic, ic, item("tick", 3), o).unwrap()
+    let mut got = String.from("")
+    while true {
+        match sc.recv() {
+            Ok(Some(x)) => { got.append("{x.name}{x.n} ") }
+            Ok(None) => { break }
+            Err(st) => {
+                got.append("{st}")
+                break
+            }
+        }
+    }
+    print(got)
+    print("ended before done: {c.len()}")
+    sc.done()
+    for s in c.spans() { plain(s) }
+    c.clear()
+
+    print("-- client streaming")
+    let cc = grpcmw.client_stream(root, ch, "/shop.Stock/Sum", ic, ic, o).unwrap()
+    for i in 1..11 { let z = cc.send(item("part", i as i64)) }
+    cc.span.int("parts", 10)
+    print(outcome(cc.close_and_recv()))
+    cc.done()
+    for s in c.spans() { plain(s) }
+    c.clear()
+
+    print("-- bidirectional, ended by the server with a status that fails both spans")
+    let bc = grpcmw.bidi(root, ch, "/shop.Stock/Echo", ic, ic, o).unwrap()
+    let z3 = bc.send(item("a", 1))
+    print(outcome(bc.recv().map(|x: Option[Item]| -> Item x.unwrap())))
+    let z4 = bc.send(item("b", -1))
+    match bc.recv() {
+        Ok(x) => print("unexpected message")
+        Err(st) => print("{st}")
+    }
+    bc.done()
+    brief(c, 2)
+
+    print("-- bidirectional, ended well")
+    let b2 = grpcmw.bidi(root, ch, "/shop.Stock/Echo", ic, ic, o).unwrap()
+    let z5 = b2.send(item("a", 1))
+    let z6 = b2.close_send()
+    print(outcome(b2.recv().map(|x: Option[Item]| -> Item x.unwrap())))
+    print(b2.recv().unwrap().is_none())
+    b2.done()
+    brief(c, 2)
+
+    print("-- the client cancels a call: its span is CANCELLED")
+    let cn = grpcmw.bidi(root, ch, "/shop.Stock/Echo", ic, ic, o).unwrap()
+    let z7 = cn.send(item("a", 1))
+    let r7 = cn.recv()
+    cn.cancel()
+    cn.done()
+    brief(c, 2)
+
+    print("-- a call released before it ended: CANCELLED too")
+    let ab = grpcmw.server_stream(root, ch, "/shop.Stock/Count", ic, ic, item("tick", 2), o).unwrap()
+    print(outcome(ab.recv().map(|x: Option[Item]| -> Item x.unwrap())))
+    ab.done()
+    settle(c, 2)
+    for s in c.spans() {
+        // (the server had sent everything, or was cut short)
+        if s.kind == tracing.Client { print("[{s.scope}] {s.name} {code(s)} status={s.status}") } else { print("[{s.scope}] {s.name} ended") }
+    }
+    c.clear()
+
+    print("-- a call that cannot start: the connection is gone")
+    let dead = start(grpcmw.handler(tr_srv, svcs))
+    stop(dead)
+    print(grpcmw.unary(root, dead.ch, "/shop.Stock/Get", ic, ic, item("x", 0), o).is_err())
+    match grpcmw.bidi(root, dead.ch, "/shop.Stock/Echo", ic, ic, o) {
+        Ok(call) => {
+            let z = call.send(item("x", 0))
+            print(call.recv().is_err())
+            call.done()
+        }
+        Err(st) => print(true)
+    }
+    let gone = c.spans()
+    let (sa, sp) = (gone[0].attr("server.address"), gone[0].attr("server.port"))
+    print("spans: {gone.len()} failed: {gone[0].status != tracing.Unset && gone[1].status != tracing.Unset} server.address: {sa} server.port: {sp}")
+    c.clear()
+
+    print("-- the caller did not sample: nothing is recorded, the flag travels on")
+    let quiet = tr_cli.start("quiet", tracing.extract(Some(sys.lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00")), None))
+    print(outcome(grpcmw.unary(quiet, ch, "/shop.Stock/Get", ic, ic, item("bolt", 0), o)))
+    quiet.end()
+    print(c.len())
+
+    print("-- no parent on the wire: the server starts a trace")
+    print(outcome(grpc.unary(ch, "/shop.Stock/Get", ic, ic, item("bolt", 0), o)))
+    let alone = c.spans()
+    print("spans: {alone.len()} server is a root: {alone[1].parent_id.len() == 0} remote={alone[1].parent_remote}")
+    c.clear()
+    root.end()
+    c.clear()
+    stop(rig)
+
+    print("-- the middleware form: gRPC streams are traced, the rest goes on")
+    let other = Mutex.new(0)
+    let next: h2.StreamHandler = |s: h2.Stream| -> () {
+        other.modify(|inout n: i32| -> () { n += 1 })
+        let mut r: List[http.Header] = List.new()
+        r.push(http.Header(":status".bytes(), "404".bytes()))
+        let z = s.send_headers(r, true)
+    }
+    let layer = grpcmw.middleware(tr_srv, svcs)
+    let rig2 = start(layer(next))
+    let r2 = tr_cli.root("mixed")
+    print(outcome(grpcmw.unary(r2, rig2.ch, "/shop.Stock/Get", ic, ic, item("bolt", 0), o)))
+    print(grpcmw.unary(r2, rig2.ch, "/shop.Stock/Nope", ic, ic, item("bolt", 0), o).is_err())
+    let mut get_health: List[http.Header] = List.new()
+    get_health.push(http.Header(":method".bytes(), "GET".bytes()))
+    get_health.push(http.Header(":scheme".bytes(), "http".bytes()))
+    get_health.push(http.Header(":path".bytes(), "/health".bytes()))
+    get_health.push(http.Header(":authority".bytes(), "test".bytes()))
+    let st = rig2.cl.open(get_health, true, time.after_ms(5000)).unwrap()
+    let head = st.headers(time.after_ms(5000)).unwrap()
+    io.outln(http.find_s(head, ":status").unwrap())
+    st.release()
+    print("not gRPC: {other.get()}")
+    settle(c, 5)
+    for s in c.spans() {
+        if s.kind == tracing.Server { print("[{s.scope}] {s.name} {code(s)} status={s.status}") }
+    }
+    c.clear()
+    stop(rig2)
+
+    print("-- the traced service itself: a method that returns after its deadline; the one-shot forms are not wrapped")
+    let traced = grpcmw.service(tr_srv, svcs[0].copy())
+    let get = traced.find("Get".bytes()).unwrap()
+    let late = def.ctx(String.from("/shop.Stock/Get"), grpcmw.metadata(caller), time.after_ms(1), String.from(""))
+    time.sleep_ms(5)
+    let given = Mutex.new(0)
+    let rawin = def.RawIn(|| -> Result[Option[List[u8]], def.Status] {
+        let n = given.modify(|inout g: i32| -> i32 {
+            g += 1
+            g
+        })
+        if n == 1 { Ok(Some(ic.enc(item("bolt", 0)).unwrap())) } else { Ok(None) }
+    })
+    let sent = Mutex.new(0)
+    let rawout = def.RawOut(|b: List[u8]| -> Result[(), def.Status] {
+        sent.modify(|inout n: i32| -> () { n += 1 })
+        Ok(())
+    })
+    let run = get.run
+    print("returned ok: {run(late, rawin, rawout).is_ok()} messages out: {sent.get()}")
+    for s in c.spans() {
+        if s.kind == tracing.Server { plain(s) }
+    }
+    c.clear()
+    let one_shot = get.proto.unwrap()
+    let direct = one_shot(def.ctx(String.from("/shop.Stock/Get"), List.new(), time.never(), String.from("")), ic.enc(item("nut", 0)).unwrap())
+    print("{direct.is_ok()} server spans: {c.len() - 1} name: {traced.name} methods: {traced.methods.len()}")
+    c.clear()
+
+    print("-- metadata, inject, extract, split_method")
+    let ctx = tracing.extract(Some(sys.lit("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")), Some(sys.lit("rojo=1")))
+    let stale = o.with_metadata("traceparent", sys.lit("stale")).with_metadata("TraceState", sys.lit("stale=1")).with_metadata("x-token", sys.lit("abc")).with_timeout(time.seconds(3))
+    let inj = grpcmw.inject(ctx, stale)
+    for h in inj.metadata { io.outln(bytes.concat(bytes.concat(h.name, sys.lit(": ")), h.value)) }
+    print("{inj.timeout.is_some()} {inj.compress}")
+    print(grpcmw.inject(tracing.none(), stale).metadata.len())
+    print(grpcmw.metadata(tracing.none()).len())
+    print(grpcmw.metadata(ctx.with_state(ctx.state().remove("rojo"))).len())
+    let back = grpcmw.extract(inj.metadata)
+    print("{back.is_valid()} {back.remote} {back.sampled()} {id(back.tracestate)}")
+    let mut two = grpcmw.metadata(ctx)
+    two.push(http.Header("tracestate".bytes(), sys.lit("congo=2")))
+    io.outln(grpcmw.extract(two).tracestate)
+    for m in ["/shop.Stock/Get", "shop.Stock/Get", "/a/b/c", "nothing", "", "/"] {
+        let (svc, name) = grpcmw.split_method(m.bytes())
+        print("[{m}] -> [{svc}] [{name}]")
+    }
+}

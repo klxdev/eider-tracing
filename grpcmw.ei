@@ -1,0 +1,408 @@
+//! tracing/grpcmw: tracing for eider-rpc's gRPC server and client (`rpc/grpc` over `http/h2`).
+//!
+//! Server. `handler(tr, services)` is `grpc.handler(services)` traced, and `middleware(tr,
+//! services)` is `grpc.middleware(services)` traced (gRPC and HTTP on one port):
+//!
+//!     let z = h2.serve(wire, h2.options(), grpcmw.handler(tr, List[greeter]))
+//!
+//! Each call is one span of kind server, for the four kinds of method alike (it starts when
+//! the method starts and ends when it returns, so it covers the whole of a streaming call). It
+//! continues the trace of the `traceparent` and `tracestate` request metadata, or starts one.
+//! Its name is the full method without the first slash (`demo.Greeter/SayHello`) and its
+//! attributes are OpenTelemetry's for RPC (semantic conventions 1.26.0, "Semantic Conventions
+//! for RPC Spans" and "Semantic Conventions for gRPC"): `rpc.system` ("grpc"), `rpc.service`
+//! (`demo.Greeter`), `rpc.method` (`SayHello`) and `rpc.grpc.status_code` (the number, 0 for
+//! OK).
+//!
+//! The method is not handed the span or its context: a `def.Ctx` cannot carry one (below).
+//! `grpcmw.extract(c.metadata)` is the caller's context, so `tr.start("load user",
+//! grpcmw.extract(c.metadata))` is a span of the same trace, but next to the server span (its
+//! parent is the caller's client span), not under it.
+//!
+//! Client. `unary`, `server_stream`, `client_stream` and `bidi` are `rpc/grpc`'s under a span
+//! of kind client that is a child of `parent`, with the span's `traceparent` (and the trace's
+//! `tracestate`) in the request metadata, the same name and attributes, and `server.address`
+//! and `server.port` from the channel's authority:
+//!
+//!     let reply = grpcmw.unary(span, ch, "/demo.Greeter/SayHello", qc, rc, req, grpc.call_opts())?
+//!
+//! A streaming call is a `grpcmw.Call`: `grpc.Call`'s methods, and the span ends with the
+//! call: when `recv` gives `Ok(None)` or `close_and_recv` its message (OK), when any of its
+//! methods gives an `Err` (that status), at `cancel` (CANCELLED), or at `done` when the call
+//! had not ended (CANCELLED: the stream is reset). Always call `done`.
+//!
+//! Which statuses fail a span is the convention's table ("gRPC Status" in the gRPC document):
+//! on the client every status but OK; on the server only UNKNOWN (2), DEADLINE_EXCEEDED (4),
+//! UNIMPLEMENTED (12), INTERNAL (13), UNAVAILABLE (14) and DATA_LOSS (15), which say the
+//! server failed; the others (CANCELLED, INVALID_ARGUMENT, NOT_FOUND, ALREADY_EXISTS,
+//! PERMISSION_DENIED, RESOURCE_EXHAUSTED, FAILED_PRECONDITION, ABORTED, OUT_OF_RANGE,
+//! UNAUTHENTICATED) are the caller's doing and leave the server span `Unset`. `fails_server`
+//! and `fails_client` are that table.
+//!
+//! What eider-rpc gives no hook for (README, "gRPC"). It has no interceptors, so the server
+//! layer wraps each method of the services (`def.Method.run`): it sees what the method
+//! returns, not what goes on the wire. A handler that traps is caught here (the span is
+//! INTERNAL, as the status `rpc/grpc` sends, and has an event `trap` with the trap's text) and
+//! a method that returns after its deadline is DEADLINE_EXCEEDED, as `rpc/grpc` decides; a
+//! call to an unknown service or method gets a span from `handler` and `middleware`
+//! (UNIMPLEMENTED), which read the path as `rpc/grpc` does. Not seen: a call refused for its
+//! `grpc-encoding` or `grpc-timeout`, a failure to send the response, the messages and their
+//! sizes. The method cannot be given the span: a `def.Ctx` has no slot for a value, cannot be
+//! copied or rebuilt with other metadata outside `rpc/def` (its `out` field's type is private)
+//! and its `set_header` takes a literal name, so a second `Ctx` cannot stand in for it. On the
+//! client the retries of `Channel.with_retry` happen inside `grpc.unary`: the span is the
+//! whole call, every attempt carries the same `traceparent`, and the attempts are not counted.
+//!
+//! `service(tr, svc)` is the traced copy of a service that `handler` gives to `rpc/grpc`. It
+//! is for gRPC only: `rpc/connect` runs the same methods (`Method.run`) for its streams, and
+//! would get spans that say "grpc".
+
+import std.bytes
+import std.task
+import std.time
+import http
+import http.h2
+import rpc.def
+import rpc.grpc
+import tracing
+
+fn text(b: List[u8]) -> String { String.from_bytes(b.copy()).unwrap_or(String.from("")) }
+
+// ---- the context in metadata
+
+/// The context in request metadata: its `traceparent` and `tracestate` (several `tracestate`
+/// values are read as one); `tracing.none()` when there is none or it is invalid.
+pub fn extract(md: List[http.Header]) -> tracing.Context {
+    let mut state: List[List[u8]] = List.new()
+    for h in md {
+        if http.eq_ci_s(h.name, "tracestate") { state.push(h.value.copy()) }
+    }
+    let mut sep: List[u8] = List.new()
+    sep.push(44)
+    let joined = if state.len() > 0 { Some(bytes.join(state, sep)) } else { None }
+    tracing.extract(http.find_s(md, "traceparent"), joined)
+}
+
+/// The metadata that carries `ctx` to another service: `traceparent`, and `tracestate` when
+/// there is one; none for `tracing.none()`.
+pub fn metadata(ctx: tracing.Context) -> List[http.Header] {
+    let mut out: List[http.Header] = List.new()
+    if !ctx.is_valid() { return out }
+    out.push(http.Header("traceparent".bytes(), ctx.traceparent()))
+    if ctx.tracestate.len() > 0 { out.push(http.Header("tracestate".bytes(), ctx.tracestate.copy())) }
+    out
+}
+
+fn without_context(md: List[http.Header]) -> List[http.Header] {
+    let mut out: List[http.Header] = List.new()
+    for h in md {
+        if !http.eq_ci_s(h.name, "traceparent") && !http.eq_ci_s(h.name, "tracestate") { out.push(h) }
+    }
+    out
+}
+
+/// `o` with the metadata of `ctx` (replacing any it has); unchanged for `tracing.none()`.
+pub fn inject(ctx: tracing.Context, o: grpc.CallOpts) -> grpc.CallOpts {
+    if !ctx.is_valid() { return o.copy() }
+    let mut md = without_context(o.metadata)
+    for h in metadata(ctx) { md.push(h) }
+    grpc.CallOpts(o.timeout, md, o.compress)
+}
+
+// ---- names, attributes, statuses
+
+/// A full method (`/demo.Greeter/SayHello`, with or without the first slash) as its service
+/// and its method: the text before and after the last slash (both empty when there is none).
+pub fn split_method(full: List[u8]) -> (String, String) {
+    let mut p = full.copy()
+    if p.len() > 0 && p[0] == 47 { p = bytes.slice(p, 1, p.len()) }
+    match bytes.rfind_byte(p, 47) {
+        Some(i) => (text(bytes.slice(p, 0, i)), text(bytes.slice(p, i + 1, p.len())))
+        None => (String.from(""), String.from(""))
+    }
+}
+
+fn span_name(svc: String, method: String) -> String {
+    let mut n = svc.copy()
+    n.push_str("/")
+    n.append(method.copy())
+    n
+}
+
+fn describe(span: tracing.Span, svc: String, method: String) {
+    span.text("rpc.system", String.from("grpc"))
+    span.text("rpc.service", svc)
+    span.text("rpc.method", method)
+}
+
+/// Whether a server span whose call ended with status `code` is failed: UNKNOWN,
+/// DEADLINE_EXCEEDED, UNIMPLEMENTED, INTERNAL, UNAVAILABLE and DATA_LOSS (the module comment).
+pub fn fails_server(code: i32) -> bool {
+    code == def.UNKNOWN || code == def.DEADLINE_EXCEEDED || code == def.UNIMPLEMENTED || code == def.INTERNAL || code == def.UNAVAILABLE || code == def.DATA_LOSS
+}
+
+/// Whether a client span whose call ended with status `code` is failed: every code but OK.
+pub fn fails_client(code: i32) -> bool { code != def.OK }
+
+fn status_text(st: def.Status) -> String {
+    let mut m = def.code_name(st.code)
+    if st.message.len() > 0 {
+        m.push_str(": ")
+        m.append(st.message.copy())
+    }
+    m
+}
+
+/// Puts the status of a finished call on its span: `rpc.grpc.status_code`, and a failed span
+/// (with the code's name and the status message) when `failed`.
+fn record(span: tracing.Span, st: def.Status, failed: bool) {
+    span.int("rpc.grpc.status_code", st.code as i64)
+    if failed { span.fail(status_text(st)) }
+}
+
+// ---- the server
+
+fn traced_run(tr: tracing.Tracer, svc: String, method: String, run: fn(def.Ctx, def.RawIn, def.RawOut) -> Result[(), def.Status]) -> fn(def.Ctx, def.RawIn, def.RawOut) -> Result[(), def.Status] uses io, clock {
+    |c: def.Ctx, inp: def.RawIn, out: def.RawOut| -> Result[(), def.Status] {
+        let span = tr.begin(span_name(svc, method), tracing.Server, extract(c.metadata))
+        if span.is_recording() { describe(span, svc.copy(), method.copy()) }
+        // rpc/grpc catches a trap outside this function, where the span cannot be ended: it is
+        // caught here first, and answered with the status rpc/grpc gives it
+        let result = match task.catch(|| -> Result[(), def.Status] { run(c, inp, out) }) {
+            Ok(r) => r
+            Err(why) => {
+                span.event("trap", tracing.attrs().text("message", why))
+                Err(def.status(def.INTERNAL, "the handler failed"))
+            }
+        }
+        if span.is_recording() {
+            let mut st = match result {
+                Ok(z) => def.ok()
+                Err(e) => e.copy()
+            }
+            // as rpc/grpc decides it: a method that returned after the caller's deadline
+            if st.code == def.OK && c.deadline.expired() { st = def.status(def.DEADLINE_EXCEEDED, "the deadline passed") }
+            record(span, st, fails_server(st.code))
+        }
+        span.end()
+        result
+    }
+}
+
+/// The traced copy of `svc` for `rpc/grpc`: each call of one of its methods is a server span
+/// (see the module comment). `handler` and `middleware` call this for you.
+pub fn service(tr: tracing.Tracer, svc: def.Service) -> def.Service uses io, clock {
+    let mut out = def.service("")
+    out.name = svc.name.copy()
+    for m in svc.methods {
+        out.methods.push(def.Method(m.name.copy(), m.kind, traced_run(tr, svc.name.copy(), m.name.copy(), m.run), m.jrun, m.proto, m.json))
+    }
+    out
+}
+
+/// `service` for each of `services`.
+pub fn services(tr: tracing.Tracer, list: List[def.Service]) -> List[def.Service] uses io, clock {
+    let mut out: List[def.Service] = List.new()
+    for s in list { out.push(service(tr, s)) }
+    out
+}
+
+/// A span for a gRPC call on `s` that names no method of `list`: `rpc/grpc` answers it
+/// UNIMPLEMENTED without calling anything this module wraps. Nothing for any other stream.
+fn unknown_call(tr: tracing.Tracer, list: List[def.Service], s: h2.Stream) uses io, clock {
+    let head = match s.headers(time.never()) {
+        Ok(h) => h
+        Err(e) => { return }
+    }
+    if !grpc.is_grpc(head) { return }
+    let path = http.find_s(head, ":path").unwrap_or(List.new())
+    let (svc, method) = split_method(path)
+    for sv in list {
+        if sv.name == svc && sv.find(method.bytes()).is_some() { return }
+    }
+    let span = tr.begin(if svc.len() > 0 { span_name(svc, method) } else { text(path) }, tracing.Server, extract(grpc.metadata_of(head)))
+    if span.is_recording() {
+        describe(span, svc, method)
+        record(span, def.status(def.UNIMPLEMENTED, "unknown service or method"), true)
+    }
+    span.end()
+}
+
+/// `grpc.handler_with(services, max_recv)`, traced: an `h2.StreamHandler` for `h2.serve`.
+pub fn handler_with(tr: tracing.Tracer, list: List[def.Service], max_recv: usize) -> h2.StreamHandler uses io, clock {
+    let inner = grpc.handler_with(services(tr, list), max_recv)
+    |s: h2.Stream| -> () {
+        unknown_call(tr, list, s)
+        inner(s)
+    }
+}
+
+/// `grpc.handler(services)`, traced (see the module comment).
+pub fn handler(tr: tracing.Tracer, list: List[def.Service]) -> h2.StreamHandler uses io, clock { handler_with(tr, list, 4194304) }
+
+/// `grpc.middleware(services)`, traced: a layer for `server.Config.h2_wrap`. Streams that are
+/// not gRPC go to the HTTP handler untouched (`httpmw` traces those).
+pub fn middleware(tr: tracing.Tracer, list: List[def.Service]) -> h2.Middleware uses io, clock {
+    let layer = grpc.middleware(services(tr, list))
+    |next: h2.StreamHandler| -> h2.StreamHandler {
+        let inner = layer(next)
+        |s: h2.Stream| -> () {
+            unknown_call(tr, list, s)
+            inner(s)
+        }
+    }
+}
+
+// ---- the client
+
+fn client_span(parent: tracing.Span, ch: grpc.Channel, method: str) -> tracing.Span uses io, clock {
+    let (svc, m) = split_method(method.bytes())
+    let name = if svc.len() > 0 { span_name(svc, m) } else { String.from(method) }
+    let span = parent.tr.begin(name, tracing.Client, parent.context())
+    if span.is_recording() {
+        describe(span, svc, m)
+        // the authority is `host:port`, or a name alone
+        let a = ch.authority.copy()
+        let mut host = a.copy()
+        match bytes.rfind_byte(a, 58) {
+            Some(i) => {
+                match bytes.parse_u64(bytes.slice(a, i + 1, a.len())) {
+                    Some(port) => {
+                        host = bytes.slice(a, 0, i)
+                        span.int("server.port", port as i64)
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        if host.len() > 0 { span.text("server.address", text(host)) }
+    }
+    span
+}
+
+fn finish(span: tracing.Span, st: def.Status) uses clock {
+    record(span, st, fails_client(st.code))
+    span.end()
+}
+
+/// `grpc.unary` under a client span that is a child of `parent` (see the module comment):
+/// `method` is `/pkg.Service/Method`. The span covers the retries of a channel that has them.
+pub fn unary[Q, R](parent: tracing.Span, ch: grpc.Channel, method: str, qc: def.Codec[Q], rc: def.Codec[R], req: Q, o: grpc.CallOpts) -> Result[R, def.Status] uses io, clock {
+    let span = client_span(parent, ch, method)
+    match grpc.unary(ch, method, qc, rc, req, inject(span.context(), o)) {
+        Ok(r) => {
+            finish(span, def.ok())
+            Ok(r)
+        }
+        Err(st) => {
+            finish(span, st.copy())
+            Err(st)
+        }
+    }
+}
+
+/// A streaming call in progress under its client span: `grpc.Call`'s methods. The span ends
+/// with the call (see the module comment); `span` is there for attributes and events.
+pub type Call[Q, R] = { call: grpc.Call[Q, R], span: tracing.Span }
+
+impl[Q, R] Call[Q, R] {
+    /// Sends a request message.
+    fn send(self, q: Q) -> Result[(), def.Status] uses io, clock {
+        match self.call.send(q) {
+            Ok(z) => Ok(())
+            Err(st) => {
+                finish(self.span, st.copy())
+                Err(st)
+            }
+        }
+    }
+
+    /// Says no more requests are coming.
+    fn close_send(self) -> Result[(), def.Status] uses io, clock {
+        match self.call.close_send() {
+            Ok(z) => Ok(())
+            Err(st) => {
+                finish(self.span, st.copy())
+                Err(st)
+            }
+        }
+    }
+
+    /// The next response message; `Ok(None)` at the end of a call that succeeded (the span
+    /// ends), the status of one that failed (the span ends with it).
+    fn recv(self) -> Result[Option[R], def.Status] uses io, clock {
+        match self.call.recv() {
+            Ok(Some(r)) => Ok(Some(r))
+            Ok(None) => {
+                finish(self.span, def.ok())
+                Ok(None)
+            }
+            Err(st) => {
+                finish(self.span, st.copy())
+                Err(st)
+            }
+        }
+    }
+
+    /// For a client-streaming call: closes the request stream and returns the one response;
+    /// the span ends.
+    fn close_and_recv(self) -> Result[R, def.Status] uses io, clock {
+        match self.call.close_and_recv() {
+            Ok(r) => {
+                finish(self.span, def.ok())
+                Ok(r)
+            }
+            Err(st) => {
+                finish(self.span, st.copy())
+                Err(st)
+            }
+        }
+    }
+
+    /// The metadata the server sent with the response head, and its trailers (once the call ended).
+    fn header_metadata(self) -> List[http.Header] { self.call.header_metadata() }
+    fn trailer_metadata(self) -> List[http.Header] { self.call.trailer_metadata() }
+
+    /// Gives up on the call; the span ends CANCELLED unless the call had ended.
+    fn cancel(self) uses io, clock {
+        finish(self.span, def.status(def.CANCELLED, "cancelled by the caller"))
+        self.call.cancel()
+    }
+
+    /// Releases the call's stream; call it when finished with it. A call that had not ended
+    /// is reset, and its span ends CANCELLED.
+    fn done(self) uses io, clock {
+        finish(self.span, def.status(def.CANCELLED, "released before the call ended"))
+        self.call.done()
+    }
+}
+
+fn opened[Q, R](span: tracing.Span, got: Result[grpc.Call[Q, R], def.Status]) -> Result[Call[Q, R], def.Status] uses clock {
+    match got {
+        Ok(call) => Ok(Call(call, span))
+        Err(st) => {
+            finish(span, st.copy())
+            Err(st)
+        }
+    }
+}
+
+/// `grpc.server_stream` under a client span: one request, then `recv` until `Ok(None)`.
+pub fn server_stream[Q, R](parent: tracing.Span, ch: grpc.Channel, method: str, qc: def.Codec[Q], rc: def.Codec[R], req: Q, o: grpc.CallOpts) -> Result[Call[Q, R], def.Status] uses io, clock {
+    let span = client_span(parent, ch, method)
+    opened(span, grpc.server_stream(ch, method, qc, rc, req, inject(span.context(), o)))
+}
+
+/// `grpc.client_stream` under a client span: `send` requests, then `close_and_recv`.
+pub fn client_stream[Q, R](parent: tracing.Span, ch: grpc.Channel, method: str, qc: def.Codec[Q], rc: def.Codec[R], o: grpc.CallOpts) -> Result[Call[Q, R], def.Status] uses io, clock {
+    let span = client_span(parent, ch, method)
+    opened(span, grpc.client_stream(ch, method, qc, rc, inject(span.context(), o)))
+}
+
+/// `grpc.bidi` under a client span: `send` and `recv` in any interleaving, `close_send` when
+/// done sending.
+pub fn bidi[Q, R](parent: tracing.Span, ch: grpc.Channel, method: str, qc: def.Codec[Q], rc: def.Codec[R], o: grpc.CallOpts) -> Result[Call[Q, R], def.Status] uses io, clock {
+    let span = client_span(parent, ch, method)
+    opened(span, grpc.bidi(ch, method, qc, rc, inject(span.context(), o)))
+}
