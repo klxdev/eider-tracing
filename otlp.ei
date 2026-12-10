@@ -29,8 +29,11 @@
 //! status is final: that batch and what the flush had not sent yet are dropped and counted. There is no backoff and no `Retry-After`
 //! handling beyond that: `run` simply tries again at its next interval.
 //!
-//! Limits: plain HTTP only (a collector on the same host or in the same pod; no TLS), JSON only
-//! (no binary Protobuf, no gzip), one connection per batch.
+//! This module is JSON over plain HTTP (a collector on the same host or in the same pod), one
+//! connection per batch, no gzip. `tracing.otlppb` sends the same request in the binary
+//! Protobuf encoding and `tracing.otlptls` sends either to an `https://` endpoint; both go
+//! through `flush_with` and `run_with`, which are `flush` and `run` for any function that sends
+//! one batch (a `Sender`).
 
 import core.sys
 import std.bytes
@@ -358,6 +361,59 @@ pub fn run(buf: tracing.Buffer, ep: Endpoint, every: time.Duration, stop: task.T
     while !done {
         done = stop.wait(time.after(every))
         let f = flush(buf, ep)
+        total.sent += f.sent
+        total.lost += f.lost
+        total.failure = f.failure
+    }
+    total
+}
+
+// ---- the same for another way of sending a batch
+
+/// What sends one batch and reads the collector's answer: `Endpoint.send` is one, and so are
+/// `tracing.otlppb`'s (Protobuf) and `tracing.otlptls`'s (https) senders.
+pub type Sender = fn(List[tracing.SpanData]) -> Result[Receipt, Failure]
+
+/// `flush` through `send`: everything `buf` holds, in batches of at most `max_batch` spans
+/// (0: one batch), with `flush`'s rules for failures.
+pub fn flush_with(buf: tracing.Buffer, max_batch: usize, send: Sender) -> Flushed {
+    let all = buf.take()
+    let mut out = Flushed(0, 0, None)
+    let mut at: usize = 0
+    while at < all.len() {
+        let mut batch: List[tracing.SpanData] = List.new()
+        let mut end = at + max_batch
+        if max_batch == 0 || end > all.len() { end = all.len() }
+        for i in at..end { batch.push(all[i].copy()) }
+        match send(batch) {
+            Ok(r) => {
+                out.sent += ((end - at) as i64) - r.rejected
+                out.lost += r.rejected
+            }
+            Err(f) => {
+                if f.retry {
+                    let mut rest: List[tracing.SpanData] = List.new()
+                    for i in at..all.len() { rest.push(all[i].copy()) }
+                    buf.put_back(rest)
+                } else {
+                    out.lost += (all.len() - at) as i64
+                }
+                out.failure = Some(f)
+                return out
+            }
+        }
+        at = end
+    }
+    out
+}
+
+/// `run` through `send`: `flush_with` every `every` until `stop` is cancelled, then once more.
+pub fn run_with(buf: tracing.Buffer, max_batch: usize, send: Sender, every: time.Duration, stop: task.Token) -> Flushed uses io, clock {
+    let mut total = Flushed(0, 0, None)
+    let mut done = false
+    while !done {
+        done = stop.wait(time.after(every))
+        let f = flush_with(buf, max_batch, send)
         total.sent += f.sent
         total.lost += f.lost
         total.failure = f.failure

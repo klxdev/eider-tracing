@@ -1,0 +1,139 @@
+-- the schema, from the registry that encodes
+message opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest
+  1 resource_spans: repeated opentelemetry.proto.trace.v1.ResourceSpans
+message opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse
+  1 partial_success: opentelemetry.proto.collector.trace.v1.ExportTracePartialSuccess
+message opentelemetry.proto.collector.trace.v1.ExportTracePartialSuccess
+  1 rejected_spans: int64
+  2 error_message: string
+message opentelemetry.proto.trace.v1.ResourceSpans
+  1 resource: opentelemetry.proto.resource.v1.Resource
+  2 scope_spans: repeated opentelemetry.proto.trace.v1.ScopeSpans
+  3 schema_url: string
+message opentelemetry.proto.trace.v1.ScopeSpans
+  1 scope: opentelemetry.proto.common.v1.InstrumentationScope
+  2 spans: repeated opentelemetry.proto.trace.v1.Span
+  3 schema_url: string
+message opentelemetry.proto.trace.v1.Span
+  1 trace_id: bytes
+  2 span_id: bytes
+  3 trace_state: string
+  4 parent_span_id: bytes
+  5 name: string
+  6 kind: enum
+  7 start_time_unix_nano: fixed64
+  8 end_time_unix_nano: fixed64
+  9 attributes: repeated opentelemetry.proto.common.v1.KeyValue
+  10 dropped_attributes_count: uint32
+  11 events: repeated opentelemetry.proto.trace.v1.Span.Event
+  12 dropped_events_count: uint32
+  13 links: repeated opentelemetry.proto.trace.v1.Span.Link
+  14 dropped_links_count: uint32
+  15 status: opentelemetry.proto.trace.v1.Status
+  16 flags: fixed32
+message opentelemetry.proto.trace.v1.Span.Event
+  1 time_unix_nano: fixed64
+  2 name: string
+  3 attributes: repeated opentelemetry.proto.common.v1.KeyValue
+  4 dropped_attributes_count: uint32
+message opentelemetry.proto.trace.v1.Span.Link
+  1 trace_id: bytes
+  2 span_id: bytes
+  3 trace_state: string
+  4 attributes: repeated opentelemetry.proto.common.v1.KeyValue
+  5 dropped_attributes_count: uint32
+  6 flags: fixed32
+message opentelemetry.proto.trace.v1.Status
+  2 message: string
+  3 code: enum
+message opentelemetry.proto.resource.v1.Resource
+  1 attributes: repeated opentelemetry.proto.common.v1.KeyValue
+  2 dropped_attributes_count: uint32
+message opentelemetry.proto.common.v1.InstrumentationScope
+  1 name: string
+  2 version: string
+  3 attributes: repeated opentelemetry.proto.common.v1.KeyValue
+  4 dropped_attributes_count: uint32
+message opentelemetry.proto.common.v1.KeyValue
+  1 key: string
+  2 value: opentelemetry.proto.common.v1.AnyValue
+message opentelemetry.proto.common.v1.AnyValue
+  oneof value
+    1 StringValue: string
+    2 BoolValue: bool
+    3 IntValue: int64
+    4 DoubleValue: double
+    5 ArrayOf: opentelemetry.proto.common.v1.ArrayValue
+    6 KvlistOf: opentelemetry.proto.common.v1.KeyValueList
+    7 BytesValue: bytes
+message opentelemetry.proto.common.v1.ArrayValue
+  1 values: repeated opentelemetry.proto.common.v1.AnyValue
+message opentelemetry.proto.common.v1.KeyValueList
+  1 values: repeated opentelemetry.proto.common.v1.KeyValue
+message google.rpc.Status
+  1 code: int32
+  2 message: string
+  3 details: repeated google.protobuf.Any
+message google.protobuf.Any
+  1 type_url: string
+  2 value: bytes
+messages: 17
+the same as the hand-built registry: 17 of 17
+-- golden bytes
+0aad020a190a170a0c736572766963652e6e616d6512070a05746f646f73128f020a060a0473686f701284020a100af7651916cd43dd8448eb211c80319c120800f067aa0ba902b71a06726f6a6f3d312208b7ad6b71692033312a0e474554202f746f646f732f3a6964300239408fcef6f0ebe31841a072e5f6f0ebe3184a1c0a13687474702e726571756573742e6d6574686f6412050a034745544a200a19687474702e726573706f6e73652e7374617475735f636f6465120318c8014a0f0a0963616368652e686974120210004a110a046c6f6164120921000000000000e83f4a140a0564656c7461120b18feffffffffffffffff0150025a22096030d6f6f0ebe318120a6361636865206d6973731a0b0a0573686172641202180360017a081204626f6f6d1802850101030000
+a server span with everything: the bytes worked out by hand: true
+0a460a0012420a00123e0a104bf92f3577b34da6a3ce929d0e0e4736120811111111111111112a047469636b30013901000000000000004102000000000000007a00850100010000
+the least there is: the bytes worked out by hand: true
+{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"todos"}}]},"scopeSpans":[{"scope":{"name":"shop"},"spans":[{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"00f067aa0ba902b7","traceState":"rojo=1","parentSpanId":"b7ad6b7169203331","flags":769,"name":"GET /todos/:id","kind":2,"startTimeUnixNano":"1793536496789000000","endTimeUnixNano":"1793536496790500000","attributes":[{"key":"http.request.method","value":{"stringValue":"GET"}},{"key":"http.response.status_code","value":{"intValue":"200"}},{"key":"cache.hit","value":{"boolValue":false}},{"key":"load","value":{"doubleValue":0.75}},{"key":"delta","value":{"intValue":"-2"}}],"droppedAttributesCount":2,"events":[{"timeUnixNano":"1793536496789500000","name":"cache miss","attributes":[{"key":"shard","value":{"intValue":"3"}}]}],"droppedEventsCount":1,"status":{"message":"boom","code":2}}]}]}]}
+the golden bytes decode to the request that was encoded: true
+no spans: 0a020a00
+-- decoded with eider-proto and written as JSON: what tracing/otlp writes for the same spans
+protobuf 634 bytes, JSON 1754 bytes
+the same as otlp.payload: true
+and for the golden spans: true
+scopes: 2 spans: 2 1
+trace_id 16 bytes, span_id 8, parent_span_id 8; a root's parent_span_id 0
+written again by eider-proto: true
+encode: true
+-- the collector's answers
+accepted, rejected=0 message=[]
+accepted, rejected=2 message=[two spans are too old]
+accepted, rejected=0 message=[]
+accepted, rejected=0 message=[]
+failed: status=503 retry=true [HTTP status 503: collector is restarting]
+failed: status=429 retry=true [HTTP status 429]
+failed: status=502 retry=true [HTTP status 502]
+failed: status=504 retry=true [HTTP status 504]
+failed: status=400 retry=false [HTTP status 400: bad request]
+accepted, rejected=3 message=[as json]
+failed: status=503 retry=true [HTTP status 503: json too]
+-- over HTTP to a collector on the loopback
+accepted, rejected=0 message=[]
+POST
+/v1/traces
+application/x-protobuf
+secret
+true
+request: true false 2
+accepted, rejected=2 message=[two spans are too old]
+failed: status=503 retry=true [HTTP status 503: collector is restarting]
+failed: status=400 retry=false [HTTP status 400]
+-- a buffer: flush in batches, keep the batch after a status to retry, drop it after a final one
+queued=5 dropped=2
+sent=5 lost=0 failed=false requests=3 queued=0
+spans in the first and the last request: 2 1
+sent=2 lost=0 retry=true queued=1
+sent=0 lost=1 retry=false queued=0
+sent=0 lost=0 failed=false
+-- run: flushes until its token is cancelled, then once more
+true
+2
+0
+-- nobody listens: a failure to retry, the spans stay queued
+sent=0 status=0 retry=true queued=1
+-- flush_with and run_with: any function that sends a batch
+sent=4 lost=2 retry=true queued=2 batches=[3, 3, 2]
+sent=2 lost=0 failed=false queued=0 batches=[3, 3, 2, 2]
+sent=0 lost=3 status=400 queued=0
+sent=0 lost=0 failed=false
+sent=1 lost=0 queued=0

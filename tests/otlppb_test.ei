@@ -1,0 +1,636 @@
+// tracing/otlppb: the OTLP trace messages in the Protobuf wire format.
+//
+// 1. The schema, printed from the registry that encodes: every message, field, number and type,
+//    to check against opentelemetry-proto's .proto files, and compared with a registry built by
+//    hand with eider-proto's builder.
+// 2. Golden bytes for two fixed spans and for the collector's answers. They were computed
+//    without eider-proto and without a Protobuf library, by this Python program, which writes
+//    the wire format by hand (python3 golden.py prints the five hex lines of GOLDEN below):
+//
+//     # The Protobuf wire format by hand (no protobuf library): the golden bytes of tests/otlppb_test.ei.
+//     import struct
+//
+//     def varint(n):
+//         out = b""
+//         while True:
+//             b = n & 0x7F
+//             n >>= 7
+//             if n:
+//                 out += bytes([b | 0x80])
+//             else:
+//                 return out + bytes([b])
+//
+//     def tag(field, wire): return varint((field << 3) | wire)
+//     def ld(field, payload): return tag(field, 2) + varint(len(payload)) + payload      # LEN: string, bytes, message
+//     def vi(field, n): return tag(field, 0) + varint(n)                                 # VARINT: int64, uint32, bool, enum
+//     def f64(field, n): return tag(field, 1) + struct.pack("<Q", n)                     # I64: fixed64
+//     def dbl(field, x): return tag(field, 1) + struct.pack("<d", x)                     # I64: double
+//     def f32(field, n): return tag(field, 5) + struct.pack("<I", n)                     # I32: fixed32
+//
+//     # common.proto: AnyValue { string_value = 1; bool_value = 2; int_value = 3; double_value = 4 } (a oneof: always written)
+//     def any_str(s): return ld(1, s.encode())
+//     def any_bool(b): return vi(2, 1 if b else 0)
+//     def any_int(n): return vi(3, n & 0xFFFFFFFFFFFFFFFF)
+//     def any_dbl(x): return dbl(4, x)
+//     # KeyValue { string key = 1; AnyValue value = 2 }
+//     def kv(k, any): return ld(1, k.encode()) + ld(2, any)
+//
+//     # ---- golden 1: one server span with everything this library records
+//     event = (f64(1, 1793536496789500000)                 # Span.Event.time_unix_nano = 1 (fixed64)
+//              + ld(2, b"cache miss")                      # name = 2
+//              + ld(3, kv("shard", any_int(3))))           # attributes = 3
+//     status = ld(2, b"boom") + vi(3, 2)                   # Status.message = 2, code = 3 (STATUS_CODE_ERROR)
+//     span = (ld(1, bytes.fromhex("0af7651916cd43dd8448eb211c80319c"))   # trace_id = 1 (bytes)
+//             + ld(2, bytes.fromhex("00f067aa0ba902b7"))                 # span_id = 2
+//             + ld(3, b"rojo=1")                                         # trace_state = 3
+//             + ld(4, bytes.fromhex("b7ad6b7169203331"))                 # parent_span_id = 4
+//             + ld(5, b"GET /todos/:id")                                 # name = 5
+//             + vi(6, 2)                                                 # kind = 6 (SPAN_KIND_SERVER)
+//             + f64(7, 1793536496789000000)                              # start_time_unix_nano = 7 (fixed64)
+//             + f64(8, 1793536496790500000)                              # end_time_unix_nano = 8
+//             + ld(9, kv("http.request.method", any_str("GET")))         # attributes = 9 (repeated)
+//             + ld(9, kv("http.response.status_code", any_int(200)))
+//             + ld(9, kv("cache.hit", any_bool(False)))
+//             + ld(9, kv("load", any_dbl(0.75)))
+//             + ld(9, kv("delta", any_int(-2)))
+//             + vi(10, 2)                                                # dropped_attributes_count = 10
+//             + ld(11, event)                                            # events = 11
+//             + vi(12, 1)                                                # dropped_events_count = 12
+//             + ld(15, status)                                           # status = 15
+//             + f32(16, 0x301))                                          # flags = 16 (fixed32): sampled | 0x100 | 0x200
+//     scope_spans = ld(1, ld(1, b"shop")) + ld(2, span)                  # ScopeSpans.scope = 1 (InstrumentationScope.name = 1), spans = 2
+//     resource = ld(1, kv("service.name", any_str("todos")))             # Resource.attributes = 1
+//     resource_spans = ld(1, resource) + ld(2, scope_spans)              # ResourceSpans.resource = 1, scope_spans = 2
+//     print(ld(1, resource_spans).hex())                                 # ExportTraceServiceRequest.resource_spans = 1
+//
+//     # ---- golden 2: the least there is: a root span, no scope name, no resource attributes, status unset
+//     span2 = (ld(1, bytes.fromhex("4bf92f3577b34da6a3ce929d0e0e4736")) + ld(2, bytes.fromhex("1111111111111111"))
+//              + ld(5, b"tick") + vi(6, 1) + f64(7, 1) + f64(8, 2)
+//              + ld(15, b"")                                             # an empty Status is still present
+//              + f32(16, 0x100))                                         # not sampled, bit 8 only
+//     print(ld(1, ld(1, b"") + ld(2, ld(1, b"") + ld(2, span2))).hex())
+//
+//     # ---- the collector's answers
+//     # ExportTraceServiceResponse { partial_success = 1 { rejected_spans = 1 (int64); error_message = 2 } }
+//     print(ld(1, vi(1, 2) + ld(2, b"two spans are too old")).hex())
+//     # google.rpc.Status { code = 1 (int32); message = 2; details = 3 (repeated Any) }
+//     print((vi(1, 14) + ld(2, b"collector is restarting")).hex())
+//     # the same answer from a newer collector: a field this schema does not know (number 9) is skipped
+//     print((ld(1, vi(1, 1) + ld(2, b"one")) + ld(9, b"new")).hex())
+//
+// 3. The body for the spans of tests/export_test.ei, decoded back with eider-proto and written
+//    as OTLP JSON by this test: it must be the bytes `otlp.payload` produces for the same spans.
+// 4. The answers `receipt` reads; then the exporter against an eider-http server on the
+//    loopback that plays the collector, and `flush_with` and `run_with` with a sender of the
+//    test's own.
+import core.sys
+import std.bytes
+import std.encoding
+import std.io
+import std.net
+import std.serialization
+import std.task
+import std.time
+import json
+import http
+import http.server
+import proto
+import tracing
+import tracing.jsonl
+import tracing.otlp
+import tracing.otlppb
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+fn unhex(s: str) -> List[u8] { encoding.unhex(sys.lit(s)).unwrap() }
+
+// ---- 1. the schema
+
+fn kind_name(k: i32) -> str {
+    if k == proto.DOUBLE { return "double" }
+    if k == proto.FLOAT { return "float" }
+    if k == proto.INT64 { return "int64" }
+    if k == proto.UINT64 { return "uint64" }
+    if k == proto.INT32 { return "int32" }
+    if k == proto.FIXED64 { return "fixed64" }
+    if k == proto.FIXED32 { return "fixed32" }
+    if k == proto.BOOL { return "bool" }
+    if k == proto.STRING { return "string" }
+    if k == proto.MESSAGE { return "message" }
+    if k == proto.BYTES { return "bytes" }
+    if k == proto.UINT32 { return "uint32" }
+    if k == proto.ENUM { return "enum" }
+    if k == proto.SFIXED32 { return "sfixed32" }
+    if k == proto.SFIXED64 { return "sfixed64" }
+    if k == proto.SINT32 { return "sint32" }
+    if k == proto.SINT64 { return "sint64" }
+    "?"
+}
+
+fn show_field(f: proto.Field, indent: str) uses io {
+    let name = String.from_bytes(f.name.copy()).unwrap()
+    let ty = if f.kind == proto.MESSAGE { String.from_bytes(f.msg.copy()).unwrap() } else { String.from(kind_name(f.kind)) }
+    let rep = if f.shape == 1 { "repeated " } else { "" }
+    print("{indent}{f.num} {name}: {rep}{ty}")
+}
+
+fn show_message(reg: proto.Registry, name: str) uses io {
+    let m = reg.msgs.get(String.from(name)).unwrap()
+    print("message {name}")
+    for f in m.fields { show_field(f, "  ") }
+    for o in m.oneofs {
+        print("  oneof {String.from_bytes(o.name.copy()).unwrap()}")
+        for f in o.variants { show_field(f, "    ") }
+    }
+}
+
+fn messages() -> List[str] {
+    List[
+    "opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest",
+    "opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse",
+    "opentelemetry.proto.collector.trace.v1.ExportTracePartialSuccess",
+    "opentelemetry.proto.trace.v1.ResourceSpans",
+    "opentelemetry.proto.trace.v1.ScopeSpans",
+    "opentelemetry.proto.trace.v1.Span",
+    "opentelemetry.proto.trace.v1.Span.Event",
+    "opentelemetry.proto.trace.v1.Span.Link",
+    "opentelemetry.proto.trace.v1.Status",
+    "opentelemetry.proto.resource.v1.Resource",
+    "opentelemetry.proto.common.v1.InstrumentationScope",
+    "opentelemetry.proto.common.v1.KeyValue",
+    "opentelemetry.proto.common.v1.AnyValue",
+    "opentelemetry.proto.common.v1.ArrayValue",
+    "opentelemetry.proto.common.v1.KeyValueList",
+    "google.rpc.Status",
+    "google.protobuf.Any",
+    ]
+}
+
+/// The same messages with eider-proto's builder, written from the .proto files a second time.
+fn by_hand() -> proto.Registry {
+    let kv = "opentelemetry.proto.common.v1.KeyValue"
+    let any = "opentelemetry.proto.common.v1.AnyValue"
+    let mut r = proto.registry()
+    r.add(proto.message("opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest")
+        .repeated_message(1, "resource_spans", "opentelemetry.proto.trace.v1.ResourceSpans"))
+    r.add(proto.message("opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse")
+        .message_field(1, "partial_success", "opentelemetry.proto.collector.trace.v1.ExportTracePartialSuccess"))
+    r.add(proto.message("opentelemetry.proto.collector.trace.v1.ExportTracePartialSuccess")
+        .field(1, "rejected_spans", proto.INT64)
+        .field(2, "error_message", proto.STRING))
+    r.add(proto.message("opentelemetry.proto.trace.v1.ResourceSpans")
+        .message_field(1, "resource", "opentelemetry.proto.resource.v1.Resource")
+        .repeated_message(2, "scope_spans", "opentelemetry.proto.trace.v1.ScopeSpans")
+        .field(3, "schema_url", proto.STRING))
+    r.add(proto.message("opentelemetry.proto.trace.v1.ScopeSpans")
+        .message_field(1, "scope", "opentelemetry.proto.common.v1.InstrumentationScope")
+        .repeated_message(2, "spans", "opentelemetry.proto.trace.v1.Span")
+        .field(3, "schema_url", proto.STRING))
+    r.add(proto.message("opentelemetry.proto.trace.v1.Span")
+        .field(1, "trace_id", proto.BYTES)
+        .field(2, "span_id", proto.BYTES)
+        .field(3, "trace_state", proto.STRING)
+        .field(4, "parent_span_id", proto.BYTES)
+        .field(5, "name", proto.STRING)
+        .field(6, "kind", proto.ENUM)
+        .field(7, "start_time_unix_nano", proto.FIXED64)
+        .field(8, "end_time_unix_nano", proto.FIXED64)
+        .repeated_message(9, "attributes", kv)
+        .field(10, "dropped_attributes_count", proto.UINT32)
+        .repeated_message(11, "events", "opentelemetry.proto.trace.v1.Span.Event")
+        .field(12, "dropped_events_count", proto.UINT32)
+        .repeated_message(13, "links", "opentelemetry.proto.trace.v1.Span.Link")
+        .field(14, "dropped_links_count", proto.UINT32)
+        .message_field(15, "status", "opentelemetry.proto.trace.v1.Status")
+        .field(16, "flags", proto.FIXED32))
+    r.add(proto.message("opentelemetry.proto.trace.v1.Span.Event")
+        .field(1, "time_unix_nano", proto.FIXED64)
+        .field(2, "name", proto.STRING)
+        .repeated_message(3, "attributes", kv)
+        .field(4, "dropped_attributes_count", proto.UINT32))
+    r.add(proto.message("opentelemetry.proto.trace.v1.Span.Link")
+        .field(1, "trace_id", proto.BYTES)
+        .field(2, "span_id", proto.BYTES)
+        .field(3, "trace_state", proto.STRING)
+        .repeated_message(4, "attributes", kv)
+        .field(5, "dropped_attributes_count", proto.UINT32)
+        .field(6, "flags", proto.FIXED32))
+    r.add(proto.message("opentelemetry.proto.trace.v1.Status")
+        .field(2, "message", proto.STRING)
+        .field(3, "code", proto.ENUM))
+    r.add(proto.message("opentelemetry.proto.resource.v1.Resource")
+        .repeated_message(1, "attributes", kv)
+        .field(2, "dropped_attributes_count", proto.UINT32))
+    r.add(proto.message("opentelemetry.proto.common.v1.InstrumentationScope")
+        .field(1, "name", proto.STRING)
+        .field(2, "version", proto.STRING)
+        .repeated_message(3, "attributes", kv)
+        .field(4, "dropped_attributes_count", proto.UINT32))
+    r.add(proto.message(kv)
+        .field(1, "key", proto.STRING)
+        .message_field(2, "value", any))
+    r.add(proto.message(any)
+        .oneof("value", List[proto.member(1, "StringValue", proto.STRING, ""), proto.member(2, "BoolValue", proto.BOOL, ""),
+            proto.member(3, "IntValue", proto.INT64, ""), proto.member(4, "DoubleValue", proto.DOUBLE, ""),
+            proto.member(5, "ArrayOf", proto.MESSAGE, "opentelemetry.proto.common.v1.ArrayValue"),
+            proto.member(6, "KvlistOf", proto.MESSAGE, "opentelemetry.proto.common.v1.KeyValueList"),
+            proto.member(7, "BytesValue", proto.BYTES, "")]))
+    r.add(proto.message("opentelemetry.proto.common.v1.ArrayValue").repeated_message(1, "values", any))
+    r.add(proto.message("opentelemetry.proto.common.v1.KeyValueList").repeated_message(1, "values", kv))
+    r.add(proto.message("google.rpc.Status")
+        .field(1, "code", proto.INT32)
+        .field(2, "message", proto.STRING)
+        .repeated_message(3, "details", "google.protobuf.Any"))
+    r.add(proto.message("google.protobuf.Any")
+        .field(1, "type_url", proto.STRING)
+        .field(2, "value", proto.BYTES))
+    r
+}
+
+// ---- 2. the golden bytes (the output of the Python program above, line by line)
+
+fn golden() -> List[str] {
+    List[
+    "0aad020a190a170a0c736572766963652e6e616d6512070a05746f646f73128f020a060a0473686f701284020a100af7651916cd43dd8448eb211c80319c120800f067aa0ba902b71a06726f6a6f3d312208b7ad6b71692033312a0e474554202f746f646f732f3a6964300239408fcef6f0ebe31841a072e5f6f0ebe3184a1c0a13687474702e726571756573742e6d6574686f6412050a034745544a200a19687474702e726573706f6e73652e7374617475735f636f6465120318c8014a0f0a0963616368652e686974120210004a110a046c6f6164120921000000000000e83f4a140a0564656c7461120b18feffffffffffffffff0150025a22096030d6f6f0ebe318120a6361636865206d6973731a0b0a0573686172641202180360017a081204626f6f6d1802850101030000",
+    "0a460a0012420a00123e0a104bf92f3577b34da6a3ce929d0e0e4736120811111111111111112a047469636b30013901000000000000004102000000000000007a00850100010000",
+    "0a190802121574776f207370616e732061726520746f6f206f6c64",
+    "080e1217636f6c6c6563746f722069732072657374617274696e67",
+    "0a07080112036f6e654a036e6577",
+    ]
+}
+
+fn attr(key: str, v: tracing.Value) -> tracing.Attr { tracing.Attr(String.from(key), v) }
+
+fn golden_one() -> tracing.SpanData {
+    let ctx = tracing.Context(lit("0af7651916cd43dd8448eb211c80319c"), lit("00f067aa0ba902b7"), 1, lit("rojo=1"), false)
+    let attrs = List[attr("http.request.method", tracing.Text(String.from("GET"))), attr("http.response.status_code", tracing.Int(200)),
+        attr("cache.hit", tracing.Flag(false)), attr("load", tracing.Float(0.75)), attr("delta", tracing.Int(-2))]
+    let events = List[tracing.Event(String.from("cache miss"), 1793536496789500000, List[attr("shard", tracing.Int(3))])]
+    tracing.SpanData(ctx, lit("b7ad6b7169203331"), true, String.from("GET /todos/:id"), tracing.Server, 1793536496789000000, 1793536496790500000,
+        attrs, events, tracing.Failed(String.from("boom")), 2, 1, String.from("shop"))
+}
+
+fn golden_two() -> tracing.SpanData {
+    let ctx = tracing.Context(lit("4bf92f3577b34da6a3ce929d0e0e4736"), lit("1111111111111111"), 0, List.new(), false)
+    tracing.SpanData(ctx, List.new(), false, String.from("tick"), tracing.Internal, 1, 2, List.new(), List.new(), tracing.Unset, 0, 0, String.from(""))
+}
+
+fn check_golden(what: str, got: List[u8], want: str) uses io {
+    io.outln(encoding.hex(got.copy()).bytes())
+    print("{what}: the bytes worked out by hand: {got == unhex(want)}")
+}
+
+// ---- 3. the decoded request as OTLP JSON, the way tracing/otlp writes it
+
+fn member(inout w: json.Writer, key: str, v: List[u8]) {
+    w.key(sys.lit(key))
+    w.string(v)
+}
+
+fn hex(b: serialization.Bytes) -> List[u8] { encoding.hex(b.data.copy()).bytes() }
+
+fn any_json(inout w: json.Writer, v: Option[otlppb.AnyValue]) {
+    w.begin_object()
+    match v.unwrap().value {
+        Some(otlppb.StringValue(s)) => member(inout w, "stringValue", s.bytes())
+        Some(otlppb.IntValue(n)) => member(inout w, "intValue", bytes.from_i64(n))
+        Some(otlppb.BoolValue(b)) => {
+            w.key(sys.lit("boolValue"))
+            w.bool(b)
+        }
+        Some(otlppb.DoubleValue(f)) => {
+            w.key(sys.lit("doubleValue"))
+            w.sep()
+            bytes.append(inout w.out, jsonl.float_json(f))
+        }
+        _ => member(inout w, "unexpected", List.new())
+    }
+    w.end_object()
+}
+
+fn attrs_json(inout w: json.Writer, list: List[otlppb.KeyValue]) {
+    w.begin_array()
+    for a in list {
+        w.begin_object()
+        member(inout w, "key", a.key.bytes())
+        w.key(sys.lit("value"))
+        any_json(inout w, a.value)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+fn span_json(inout w: json.Writer, s: otlppb.Span) {
+    w.begin_object()
+    member(inout w, "traceId", hex(s.trace_id))
+    member(inout w, "spanId", hex(s.span_id))
+    if s.trace_state.len() > 0 { member(inout w, "traceState", s.trace_state.bytes()) }
+    if s.parent_span_id.data.len() > 0 { member(inout w, "parentSpanId", hex(s.parent_span_id)) }
+    w.key(sys.lit("flags"))
+    w.int(s.flags as i64)
+    member(inout w, "name", s.name.bytes())
+    w.key(sys.lit("kind"))
+    w.int(s.kind as i64)
+    member(inout w, "startTimeUnixNano", bytes.from_u64(s.start_time_unix_nano))
+    member(inout w, "endTimeUnixNano", bytes.from_u64(s.end_time_unix_nano))
+    if s.attributes.len() > 0 {
+        w.key(sys.lit("attributes"))
+        attrs_json(inout w, s.attributes)
+    }
+    if s.dropped_attributes_count > 0 {
+        w.key(sys.lit("droppedAttributesCount"))
+        w.int(s.dropped_attributes_count as i64)
+    }
+    if s.events.len() > 0 {
+        w.key(sys.lit("events"))
+        w.begin_array()
+        for e in s.events {
+            w.begin_object()
+            member(inout w, "timeUnixNano", bytes.from_u64(e.time_unix_nano))
+            member(inout w, "name", e.name.bytes())
+            if e.attributes.len() > 0 {
+                w.key(sys.lit("attributes"))
+                attrs_json(inout w, e.attributes)
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if s.dropped_events_count > 0 {
+        w.key(sys.lit("droppedEventsCount"))
+        w.int(s.dropped_events_count as i64)
+    }
+    w.key(sys.lit("status"))
+    w.begin_object()
+    let st = s.status.unwrap()
+    if st.message.len() > 0 { member(inout w, "message", st.message.bytes()) }
+    if st.code != 0 {
+        w.key(sys.lit("code"))
+        w.int(st.code as i64)
+    }
+    w.end_object()
+    w.end_object()
+}
+
+fn request_json(r: otlppb.ExportTraceServiceRequest) -> List[u8] {
+    let mut w = json.writer()
+    w.begin_object()
+    w.key(sys.lit("resourceSpans"))
+    w.begin_array()
+    for rs in r.resource_spans {
+        w.begin_object()
+        w.key(sys.lit("resource"))
+        w.begin_object()
+        let res = rs.resource.unwrap()
+        if res.attributes.len() > 0 {
+            w.key(sys.lit("attributes"))
+            attrs_json(inout w, res.attributes)
+        }
+        w.end_object()
+        w.key(sys.lit("scopeSpans"))
+        w.begin_array()
+        for ss in rs.scope_spans {
+            w.begin_object()
+            w.key(sys.lit("scope"))
+            w.begin_object()
+            let sc = ss.scope.unwrap()
+            if sc.name.len() > 0 { member(inout w, "name", sc.name.bytes()) }
+            w.end_object()
+            w.key(sys.lit("spans"))
+            w.begin_array()
+            for s in ss.spans { span_json(inout w, s) }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.out
+}
+
+/// The spans of tests/export_test.ei.
+fn sample_spans() -> List[tracing.SpanData] uses io, clock {
+    let c = tracing.collector()
+    let tr = tracing.tracer(c.exporter()).with_ids(tracing.seeded(7)).with_clock(tracing.steps(1793536496788000000, 1000000)).with_scope("shop")
+    let parent = tracing.extract(Some(lit("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")), Some(lit("rojo=00f067aa0ba902b7")))
+    let root = tr.start_kind("GET /todos/:id", tracing.Server, parent)
+    root.text("http.request.method", String.from("GET"))
+    root.int("http.response.status_code", 200)
+    root.flag("cache.hit", false)
+    root.float("load", 0.75)
+    root.text("note", String.from("quote \" backslash \\ newline \n tab \t caf\u{e9}"))
+    root.event("cache miss", tracing.attrs().text("key", String.from("todo:7")).int("shard", 3))
+    let db = root.child_kind("SELECT todos", tracing.Client)
+    db.fail(String.from("connection reset"))
+    db.end()
+    let other = tr.with_scope("").with_limits(1, 0).root("background")
+    other.int("a", 1)
+    other.int("b", 2)
+    other.event("lost", tracing.attrs())
+    other.float("nan", 0.0 / 0.0)
+    other.ok()
+    other.end()
+    root.event("done", tracing.attrs())
+    root.end()
+    c.spans()
+}
+
+// ---- 4. a collector on the loopback
+
+type Seen = { requests: List[http.Request], answers: List[http.Response] }
+
+fn collector_app(st: Mutex[Seen]) -> http.Handler {
+    |req: http.Request| -> http.Response {
+        st.modify(|inout s: Seen| -> http.Response {
+            s.requests.push(req.copy())
+            if s.answers.len() == 0 { return http.respond(200, "application/x-protobuf", List.new()) }
+            let a = s.answers[0].copy()
+            let mut rest: List[http.Response] = List.new()
+            for i in 1..s.answers.len() { rest.push(s.answers[i].copy()) }
+            s.answers = rest
+            a
+        })
+    }
+}
+
+fn answer(st: Mutex[Seen], status: i32, body: List[u8]) {
+    st.modify(|inout s: Seen| -> () { s.answers.push(http.respond(status, "application/x-protobuf", body)) })
+}
+
+fn show_receipt(r: Result[otlp.Receipt, otlp.Failure]) uses io {
+    match r {
+        Ok(x) => print("accepted, rejected={x.rejected} message=[{x.message}]")
+        Err(f) => print("failed: status={f.status} retry={f.retry} [{f.message}]")
+    }
+}
+
+fn main() uses io, clock, net, threads {
+    print("-- the schema, from the registry that encodes")
+    let reg = otlppb.registry()
+    let names = messages()
+    let gold = golden()
+    for m in names { show_message(reg, m) }
+    print("messages: {reg.msgs.len()}")
+    let hand = by_hand()
+    let mut same = 0
+    for m in names {
+        let (a, b) = (reg.msgs.get(String.from(m)), hand.msgs.get(String.from(m)))
+        if a.is_some() && a == b { same += 1 } else { print("differs from the hand-built registry: {m}") }
+    }
+    print("the same as the hand-built registry: {same} of {names.len()}")
+
+    print("-- golden bytes")
+    let one = golden_one()
+    let two = golden_two()
+    let todos = tracing.attrs().text("service.name", String.from("todos"))
+    check_golden("a server span with everything", otlppb.payload(todos, List[one.copy()]), gold[0])
+    check_golden("the least there is", otlppb.payload(tracing.attrs(), List[two.copy()]), gold[1])
+    io.outln(otlp.payload(todos, List[one.copy()]))
+    let d1 = proto.unmarshal[otlppb.ExportTraceServiceRequest](reg, unhex(gold[0])).unwrap()
+    print("the golden bytes decode to the request that was encoded: {d1 == otlppb.export_request(todos, List[one.copy()])}")
+    print("no spans: {encoding.hex(otlppb.payload(tracing.attrs(), List.new()))}")
+
+    print("-- decoded with eider-proto and written as JSON: what tracing/otlp writes for the same spans")
+    let spans = sample_spans()
+    let resource = tracing.attrs().text("service.name", String.from("todos")).text("service.version", String.from("1.2.3")).int("process.pid", 4711)
+    let body = otlppb.payload(resource, spans)
+    let back = proto.unmarshal[otlppb.ExportTraceServiceRequest](reg, body.copy()).unwrap()
+    let as_json = request_json(back)
+    let want = otlp.payload(resource, spans)
+    print("protobuf {body.len()} bytes, JSON {want.len()} bytes")
+    print("the same as otlp.payload: {as_json == want}")
+    print("and for the golden spans: {request_json(d1) == otlp.payload(todos, List[one.copy()])}")
+    let rs = back.resource_spans[0].copy()
+    print("scopes: {rs.scope_spans.len()} spans: {rs.scope_spans[0].spans.len()} {rs.scope_spans[1].spans.len()}")
+    let first = rs.scope_spans[0].spans[1].copy()
+    print("trace_id {first.trace_id.data.len()} bytes, span_id {first.span_id.data.len()}, parent_span_id {first.parent_span_id.data.len()}; a root's parent_span_id {rs.scope_spans[1].spans[0].parent_span_id.data.len()}")
+    print("written again by eider-proto: {proto.marshal(reg, back).unwrap() == body}")
+    print("encode: {otlppb.encode(resource, spans).unwrap() == body}")
+
+    print("-- the collector's answers")
+    let pb = |status: i32, body: List[u8]| -> http.Response { http.respond(status, "application/x-protobuf", body) }
+    show_receipt(otlppb.receipt(pb(200, List.new())))
+    show_receipt(otlppb.receipt(pb(200, unhex(gold[2]))))
+    show_receipt(otlppb.receipt(pb(200, unhex(gold[4]))))
+    show_receipt(otlppb.receipt(pb(200, lit("not protobuf"))))
+    show_receipt(otlppb.receipt(pb(503, unhex(gold[3]))))
+    show_receipt(otlppb.receipt(pb(429, List.new())))
+    show_receipt(otlppb.receipt(pb(502, lit("<html>bad gateway</html>"))))
+    show_receipt(otlppb.receipt(pb(504, List.new())))
+    show_receipt(otlppb.receipt(pb(400, unhex("0803120b6261642072657175657374"))))
+    show_receipt(otlppb.receipt(http.json_response(200, lit("{{\"partialSuccess\":{{\"rejectedSpans\":\"3\",\"errorMessage\":\"as json\"}}}}"))))
+    show_receipt(otlppb.receipt(http.json_response(503, lit("{{\"code\":14,\"message\":\"json too\"}}"))))
+
+    print("-- over HTTP to a collector on the loopback")
+    let seen = Mutex.new(Seen(List.new(), List.new()))
+    let mut cfg = server.config()
+    cfg.log = None
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let tok = task.root()
+    let (t2, s2, st2) = (tok, srv, seen)
+    let th = spawn(|| -> server.Stats { s2.serve(collector_app(st2), t2).unwrap() })
+    let ep = otlp.endpoint(net.ipv4(127, 0, 0, 1, srv.port())).with_resource(resource).with_header("X-Api-Key", lit("secret")).with_timeout(time.seconds(5))
+    show_receipt(otlppb.send(ep, spans))
+    let got = seen.get().requests[0].copy()
+    io.outln(got.method)
+    io.outln(got.target)
+    io.outln(got.header("content-type").unwrap())
+    io.outln(got.header("x-api-key").unwrap())
+    print(got.body == body)
+    let built = otlppb.request(ep, spans)
+    print("request: {built.body == body} {built.keep_alive} {built.headers.len()}")
+    answer(seen, 200, unhex(gold[2]))
+    answer(seen, 503, unhex(gold[3]))
+    answer(seen, 400, List.new())
+    for i in 0..3 { show_receipt(otlppb.send(ep, spans)) }
+
+    print("-- a buffer: flush in batches, keep the batch after a status to retry, drop it after a final one")
+    seen.modify(|inout s: Seen| -> () { s.requests = List.new() })
+    let buf = tracing.buffer(5)
+    let tr = tracing.tracer(buf.exporter()).with_ids(tracing.seeded(9)).with_clock(tracing.steps(0, 1))
+    for i in 0..7 {
+        let s = tr.root("queued")
+        s.int("i", i as i64)
+        s.end()
+    }
+    print("queued={buf.len()} dropped={buf.dropped()}")
+    let small = ep.with_max_batch(2)
+    let f1 = otlppb.flush(buf, small)
+    print("sent={f1.sent} lost={f1.lost} failed={f1.failure.is_some()} requests={seen.get().requests.len()} queued={buf.len()}")
+    let sizes = seen.get().requests
+    let n0 = proto.unmarshal[otlppb.ExportTraceServiceRequest](reg, sizes[0].body.copy()).unwrap().resource_spans[0].scope_spans[0].spans.len()
+    let n2 = proto.unmarshal[otlppb.ExportTraceServiceRequest](reg, sizes[2].body.copy()).unwrap().resource_spans[0].scope_spans[0].spans.len()
+    print("spans in the first and the last request: {n0} {n2}")
+    for i in 0..3 {
+        let s = tr.root("again")
+        s.end()
+    }
+    answer(seen, 200, List.new())
+    answer(seen, 503, List.new())
+    let f2 = otlppb.flush(buf, small)
+    print("sent={f2.sent} lost={f2.lost} retry={f2.failure.unwrap().retry} queued={buf.len()}")
+    answer(seen, 400, List.new())
+    let f3 = otlppb.flush(buf, small)
+    print("sent={f3.sent} lost={f3.lost} retry={f3.failure.unwrap().retry} queued={buf.len()}")
+    let f4 = otlppb.flush(buf, small)
+    print("sent={f4.sent} lost={f4.lost} failed={f4.failure.is_some()}")
+
+    print("-- run: flushes until its token is cancelled, then once more")
+    seen.modify(|inout s: Seen| -> () { s.requests = List.new() })
+    let stop = task.root()
+    let (b3, e3, s3) = (buf, ep, stop)
+    let sender = spawn(|| -> i64 { otlppb.run(b3, e3, time.millis(20), s3).sent })
+    let a = tr.root("first")
+    a.end()
+    let dl = time.after_ms(5000)
+    while seen.get().requests.len() == 0 && !dl.expired() { time.sleep_ms(2) }
+    print(seen.get().requests.len() >= 1)
+    let b = tr.root("last")
+    b.end()
+    stop.cancel()
+    print(sender.join())
+    print(buf.len())
+
+    print("-- nobody listens: a failure to retry, the spans stay queued")
+    tok.cancel()
+    let stats = th.join()
+    let c = tr.root("kept")
+    c.end()
+    let f5 = otlppb.flush(buf, ep.with_timeout(time.millis(500)))
+    print("sent={f5.sent} status={f5.failure.unwrap().status} retry={f5.failure.unwrap().retry} queued={buf.len()}")
+    let drained = buf.take()
+
+    print("-- flush_with and run_with: any function that sends a batch")
+    let batches: Mutex[List[usize]] = Mutex.new(List.new())
+    let plan: Mutex[List[i32]] = Mutex.new(List[200, 200, 503, 200, 400])
+    let fake: otlp.Sender = |batch: List[tracing.SpanData]| -> Result[otlp.Receipt, otlp.Failure] {
+        batches.modify(|inout l: List[usize]| -> () { l.push(batch.len()) })
+        let status = plan.modify(|inout p: List[i32]| -> i32 {
+            if p.len() == 0 { return 200 }
+            let s = p[0]
+            p.remove(0)
+            s
+        })
+        if status == 200 { return Ok(otlp.Receipt(if batch.len() > 2 { 1 } else { 0 }, String.from(""))) }
+        Err(otlp.Failure(status, String.from("planned"), status == 503))
+    }
+    let buf2 = tracing.buffer(100)
+    let tr2 = tracing.tracer(buf2.exporter()).with_ids(tracing.seeded(3)).with_clock(tracing.steps(0, 1))
+    for i in 0..8 { tr2.root("w").end() }
+    let g1 = otlp.flush_with(buf2, 3, fake)
+    print("sent={g1.sent} lost={g1.lost} retry={g1.failure.unwrap().retry} queued={buf2.len()} batches={batches.get()}")
+    let g2 = otlp.flush_with(buf2, 0, fake)
+    print("sent={g2.sent} lost={g2.lost} failed={g2.failure.is_some()} queued={buf2.len()} batches={batches.get()}")
+    for i in 0..3 { tr2.root("w").end() }
+    let g3 = otlp.flush_with(buf2, 2, fake)
+    print("sent={g3.sent} lost={g3.lost} status={g3.failure.unwrap().status} queued={buf2.len()}")
+    let g4 = otlp.flush_with(buf2, 2, fake)
+    print("sent={g4.sent} lost={g4.lost} failed={g4.failure.is_some()}")
+    tr2.root("w").end()
+    let stop2 = task.root()
+    stop2.cancel()
+    let g5 = otlp.run_with(buf2, 10, fake, time.seconds(60), stop2)
+    print("sent={g5.sent} lost={g5.lost} queued={buf2.len()}")
+}
