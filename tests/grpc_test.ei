@@ -289,9 +289,13 @@ fn main() uses net, io, clock, threads {
     print(outcome(ab.recv().map(|x: Option[Item]| -> Item x.unwrap())))
     ab.done()
     settle(c, 2)
+    // the server's span first: the two sides end in either order
     for s in c.spans() {
         // (the server had sent everything, or was cut short)
-        if s.kind == tracing.Client { print("[{s.scope}] {s.name} {code(s)} status={s.status}") } else { print("[{s.scope}] {s.name} ended") }
+        if s.kind != tracing.Client { print("[{s.scope}] {s.name} ended") }
+    }
+    for s in c.spans() {
+        if s.kind == tracing.Client { print("[{s.scope}] {s.name} {code(s)} status={s.status}") }
     }
     c.clear()
 
