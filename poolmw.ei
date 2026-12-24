@@ -56,10 +56,12 @@ fn path(u: secure.Url) -> String { text(http.split_target(u.target.copy()).0) }
 /// `call` with the `traceparent` and `tracestate` of `ctx` in place of any it had. Unchanged
 /// (a copy) when `ctx` is not valid.
 pub fn inject(ctx: tracing.Context, call: pool.Call) -> pool.Call {
-    if !ctx.is_valid() { return pool.Call(call.method.copy(), call.url.copy(), call.headers.copy(), call.body.copy(), call.timeout, call.max_redirects) }
+    let mut out = call.copy()
+    if !ctx.is_valid() { return out }
     let mut hs = http.without(http.without(call.headers.copy(), sys.lit("traceparent")), sys.lit("tracestate"))
     for h in httpmw.headers(ctx) { hs.push(h) }
-    pool.Call(call.method.copy(), call.url.copy(), hs, call.body.copy(), call.timeout, call.max_redirects)
+    out.headers = hs
+    out
 }
 
 /// Starts the client span of `call` on `c`, a child of `parent` (see the module comment for
