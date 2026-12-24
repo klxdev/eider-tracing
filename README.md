@@ -786,3 +786,7 @@ they exist, or from `EIDER_PKG_OVERRIDE` / `EIDER_<NAME>`, else from their repos
 `scripts/test.sh` prints `skip` for them when the compiler says the toolchain has none, and
 with `NOCRYPTO=1` does not compile them at all (an eider-lang checkout would otherwise build a
 backend into its own `target/crypto` on first use). A skipped test has not passed.
+
+## Licence
+
+Copyright 2026 klxdev. Licensed under the [Apache License, Version 2.0](LICENSE).
