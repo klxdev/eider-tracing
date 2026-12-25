@@ -207,9 +207,12 @@ fn main() uses net, io, clock, threads {
     print("-- a deadline shorter than the work")
     print(outcome(grpcmw.unary(root, ch, "/shop.Stock/Slow", ic, ic, item("x", 2000), o.with_timeout(time.millis(100)))))
     settle(c, 2)
+    // (the two sides end on their own, in either order)
+    for s in c.spans() {
+        if s.kind == tracing.Client { print("[{s.scope}] {s.name} {code(s)} status={s.status}") }
+    }
     for s in c.spans() {
         // the server's method ends when the client's reset arrives (CANCELLED) or at its own deadline
-        if s.kind == tracing.Client { print("[{s.scope}] {s.name} {code(s)} status={s.status}") }
         if s.kind == tracing.Server {
             let either = code(s) == String.from("CANCELLED") || code(s) == String.from("DEADLINE_EXCEEDED")
             print("[{s.scope}] {s.name} CANCELLED or DEADLINE_EXCEEDED: {either}")
