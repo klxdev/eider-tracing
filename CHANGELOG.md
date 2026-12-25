@@ -3,10 +3,11 @@
 eider-tracing's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
-## Unreleased
+## 0.10.2
 
 - `tracing.poolmw` compiles with eider-http 0.10.2 and later: `inject` built `pool.Call` field by field, and 0.10.2 added
   one (E0405). It now changes a copy, so a call's streamed body (`with_source`) is kept too.
+- Licensed under the Apache License, Version 2.0 (`LICENSE`).
 
 ## 0.10.1
 

@@ -1,6 +1,6 @@
 [package]
 name = "tracing"
-version = "0.10.1"
+version = "0.10.2"
 eider = "0.10"
 description = "Distributed tracing: spans with attributes and events, an explicit context that crosses tasks and thread pools, W3C Trace Context, samplers, a JSON-lines exporter and OTLP/HTTP exporters (JSON or Protobuf, also over TLS), middleware for eider-http (server, client, pooled client) and eider-rpc (JSON-RPC, gRPC), trace ids on eider-logging records"
 

@@ -754,11 +754,11 @@ In your package's `eider.toml`:
 ```toml
 [deps.tracing]
 git = "https://github.com/klxdev/eider-tracing.git"
-version = "0.10.1"
+version = "0.10.2"
 uses = ["clock", "io", "net"]
 ```
 
-or `eider-pkg add tracing --git https://github.com/klxdev/eider-tracing.git --version 0.10.1`,
+or `eider-pkg add tracing --git https://github.com/klxdev/eider-tracing.git --version 0.10.2`,
 which writes the grant. The package uses `io` (random ids, the stdout exporter), `clock` and
 `net` (the HTTP client calls of `httpmw`, `rpcmw` and the exporters). A program that imports
 `tracing.grpcmw` or `tracing.poolmw` also grants it `threads` (eider-rpc's gRPC and
@@ -780,7 +780,7 @@ sh scripts/version.sh check
 The scripts use the toolchain `eider` picks, or `$EIDER_TOOLCHAIN` (an installed toolchain or
 an eider-lang checkout). Dependencies come from sibling checkouts (`../eider-http`, ...) when
 they exist, or from `EIDER_PKG_OVERRIDE` / `EIDER_<NAME>`, else from their repositories
-(`scripts/env.sh`). Tested with Eider 0.10.3.
+(`scripts/env.sh`). Tested with Eider 0.10.3 and 0.10.7.
 
 `tests/pool_test.ei` and `tests/otlp_tls_test.ei` link the toolchain's crypto backend.
 `scripts/test.sh` prints `skip` for them when the compiler says the toolchain has none, and
